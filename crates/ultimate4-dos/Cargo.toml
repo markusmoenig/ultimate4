@@ -1,0 +1,14 @@
+[package]
+name = "ultimate4-dos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ultimate4-core = { path = "../ultimate4-core" }
+
+[lints]
+workspace = true

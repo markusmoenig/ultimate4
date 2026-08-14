@@ -1,0 +1,23 @@
+[package]
+name = "ultimate4-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["pixels"]
+pixels = ["dep:pixels", "dep:winit"]
+
+[dependencies]
+pixels = { workspace = true, optional = true }
+ultimate4-core = { path = "../ultimate4-core" }
+ultimate4-dos = { path = "../ultimate4-dos" }
+winit = { workspace = true, optional = true }
+
+[[bin]]
+name = "ultimate4-desktop"
+path = "src/main.rs"
+required-features = ["pixels"]
+
+[lints]
+workspace = true
