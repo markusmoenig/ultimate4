@@ -70,8 +70,10 @@ The engine receives ordinary `LocationMap` values and contains no place-specific
 | Vesper | `VESPER.ULT` | `(201,59)` | `(1,15)` |
 | Cove | `COVE.ULT` | `(136,90)` | `(1,15)` |
 
-`LCB_2.ULT`, the upper floor of Britannia, is not a surface entrance. It will be connected
-when internal climb/descend portals are implemented.
+`LCB_2.ULT`, the upper floor of Britannia, has no overworld entrance. Two bidirectional
+stair portals connect it to `LCB_1.ULT` at `(3,3)` and `(27,3)`. Portals use stable,
+release-neutral location IDs in the core; the DOS adapter supplies the file and coordinate
+mapping.
 
 Tests use generated `.ULT`-shaped buffers and do not store the original map.
 

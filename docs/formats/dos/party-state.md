@@ -7,6 +7,7 @@ The gameplay shell currently reads these verified fields:
 
 | Offset | Size | Meaning |
 | ---: | ---: | --- |
+| `0x0004` | 4 | Move counter, little-endian |
 | `0x0008` | 39 × 8 | Eight character records |
 | `0x0140` | 4 | Food in hundredths, little-endian |
 | `0x0144` | 2 | Gold, little-endian |
@@ -16,10 +17,20 @@ The gameplay shell currently reads these verified fields:
 | `0x1DA` | 2 | Transportation, little-endian |
 | `0x1F4` | 2 | Current location, little-endian |
 
-Each 39-byte character record begins with current HP and contains a 16-byte,
-null-terminated name at record offset `20`; the status byte at record offset `38` is
-`G`, `P`, `S`, or `D`. Only the declared active records are imported into the visible
-party overview.
+The currently consumed fields inside each 39-byte character record are:
+
+| Record offset | Size | Meaning |
+| ---: | ---: | --- |
+| `0` | 2 | Current HP, little-endian |
+| `16` | 2 | Equipped weapon ID, little-endian |
+| `20` | 16 | Null-terminated name |
+| `37` | 1 | Profession ID (`0`–`7`) |
+| `38` | 1 | Status: `G`, `P`, `S`, or `D` |
+
+The profession selects the DOS combat shape (`32`–`39`). The equipped weapon selects its
+original name, attack damage, range, and polearm behavior in canonical party state. The
+move counter controls which overworld creature era is eligible. Unknown profession and
+weapon values are rejected. Only the declared active records are imported into the party.
 
 Location `0x0000` denotes the surface. The known GOG `PARTY.NEW` begins on the surface
 at `(86, 108)`, on foot (`0x001F`).

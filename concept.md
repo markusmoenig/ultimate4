@@ -8,6 +8,8 @@ Users provide data from a legally obtained copy of a supported release. Ultimate
 
 - Provide a convenient way to play supported versions of Ultima IV on modern systems.
 - Preserve the recognizable rules, content, and presentation of each supported release.
+- Do not fill gaps with invented UI, data, or mechanics. Incomplete behavior should remain
+  visibly incomplete until it can be verified against the original release.
 - Use one portable engine and a canonical internal game-state model.
 - Allow users to switch between available presentations of the game where their game state can be represented faithfully.
 - Make saved games interoperable between supported versions wherever practical.

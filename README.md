@@ -22,12 +22,19 @@ not included in this repository.
 - Detection of the known English GOG DOS release as a game directory or macOS app bundle
 - Authentic 320×200 EGA graphics, font, startup menu, and virtue questionnaire
 - Import of `PARTY.NEW` and `PARTY.SAV` party state
-- Terrain-aware overworld movement and all 16 directly enterable towns and castles
+- Terrain-aware overworld movement, all 16 directly enterable towns and castles, and
+  generic internal-map portals connecting Castle Britannia's two floors
 - City NPC placement, movement, collision, and keyword-based conversations
+- An early tactical-combat foundation using the original DOS `.CON` battlefields,
+  move-count creature eras, party-limited encounter rolls, randomized monster HP,
+  four-frame creature animation, and original combat focus presentation. Attack and
+  creature-specific rules are still being verified against the original game
 - Aspect-ratio-preserving, pixel-perfect desktop resizing
 
-Combat, dungeons, internal location portals, audio, and universal save-file writing are not
-implemented yet.
+Creature-specific ranged attacks, poison, splitting/slime behavior, spellcasting and other
+special abilities are not implemented yet. Flaming-oil fields, equipment switching,
+treasure chests, virtue effects, ship/dungeon combat, and the original defeat-recovery
+sequence also remain. Dungeons, audio, and universal save-file writing are not implemented.
 
 ## Usage
 
@@ -70,11 +77,18 @@ cargo run -p ultimate4-desktop --features pixels -- --data <path>
 
 - Arrow keys: navigate menus, answer questions, choose a talk direction, or move
 - WASD: move during gameplay
-- Enter or Space: confirm a menu choice
-- E or Enter: enter a town or castle while standing on its overworld tile
+- Enter or Space: confirm a menu choice; wait for the active party member during combat
+- E or Enter: enter a town or castle, or use stairs while standing on a portal tile
+- F, followed by a direction: attack during combat; equipped missile weapons fire along
+  that row or column and halberds reach across one party member
 - T, followed by a direction: talk to an adjacent NPC
 - Keyboard and Backspace: enter a name or conversation topic
-- Escape: cancel the current interaction or return to the startup menu
+- Escape: cancel an attack, flee combat, cancel the current interaction, or return to the
+  startup menu
+
+During combat, each living member acts before the enemies take their round. Moving a
+member beyond a battlefield edge retreats that member; retreating everyone disengages
+the encounter.
 
 Conversations recognize `name`, `look`, `job`, `health`, NPC-specific keywords, yes/no
 answers, and `bye`.

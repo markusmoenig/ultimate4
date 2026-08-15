@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ultimate4_core::{
-    BitmapFont, BitmapFontError, DialogueTopic, DialogueTrigger, Direction, LocationMap,
-    LocationPerson, MovementRules, MovementRulesError, NewGameContent, NewGameProfession,
-    PartyMemberSummary, PartyOverview, PartyStatus, PersonDialogue, PersonMovement, Position,
-    TileId, TileRule, TileSet, TileSetError, TransportMode, UiGraphics, WorldMap, WorldMapError,
+    BitmapFont, BitmapFontError, CombatMap, DialogueTopic, DialogueTrigger, Direction,
+    EncounterDefinition, LocationId, LocationMap, LocationPerson, LocationPortal, MovementRules,
+    MovementRulesError, NewGameContent, NewGameProfession, PartyMemberSummary, PartyOverview,
+    PartyStatus, PersonDialogue, PersonMovement, Position, TileId, TileRule, TileSet, TileSetError,
+    TransportMode, UiGraphics, WorldMap, WorldMapError,
 };
 
 const GOG_GAME_ID: &str = "1207658962";
@@ -34,6 +35,170 @@ const WORLD_MAP_WIDTH: u32 = 256;
 const WORLD_MAP_HEIGHT: u32 = 256;
 const WORLD_CHUNK_SIZE: usize = 32;
 const WORLD_CHUNKS_PER_ROW: usize = 8;
+const COMBAT_MAP_WIDTH: u32 = 11;
+const COMBAT_MAP_HEIGHT: u32 = 11;
+const COMBAT_MAP_SIZE: usize = 192;
+const COMBAT_TILE_COUNT: usize = 121;
+const COMBAT_CREATURE_COUNT: usize = 16;
+const COMBAT_PARTY_COUNT: usize = 8;
+const COMBAT_CREATURE_X_OFFSET: usize = 0x00;
+const COMBAT_CREATURE_Y_OFFSET: usize = 0x10;
+const COMBAT_PARTY_X_OFFSET: usize = 0x20;
+const COMBAT_PARTY_Y_OFFSET: usize = 0x28;
+const COMBAT_TILES_OFFSET: usize = 0x40;
+
+#[derive(Clone, Copy)]
+struct DosBattlefieldSpec {
+    surface_tile: TileId,
+    file: &'static str,
+}
+
+const DOS_SURFACE_BATTLEFIELDS: &[DosBattlefieldSpec] = &[
+    DosBattlefieldSpec {
+        surface_tile: TileId(3),
+        file: "MARSH.CON",
+    },
+    DosBattlefieldSpec {
+        surface_tile: TileId(4),
+        file: "GRASS.CON",
+    },
+    DosBattlefieldSpec {
+        surface_tile: TileId(5),
+        file: "BRUSH.CON",
+    },
+    DosBattlefieldSpec {
+        surface_tile: TileId(6),
+        file: "FOREST.CON",
+    },
+    DosBattlefieldSpec {
+        surface_tile: TileId(7),
+        file: "HILL.CON",
+    },
+];
+
+#[derive(Clone, Copy)]
+struct DosCreatureSpec {
+    name: &'static str,
+    tile: TileId,
+    minimum_moves: u32,
+    creature_count: usize,
+    hit_points: u16,
+}
+
+const DOS_SURFACE_CREATURES: &[DosCreatureSpec] = &[
+    DosCreatureSpec {
+        name: "Orc",
+        tile: TileId(192),
+        minimum_moves: 0,
+        creature_count: 10,
+        hit_points: 80,
+    },
+    DosCreatureSpec {
+        name: "Skeleton",
+        tile: TileId(196),
+        minimum_moves: 0,
+        creature_count: 12,
+        hit_points: 48,
+    },
+    DosCreatureSpec {
+        name: "Rogue",
+        tile: TileId(200),
+        minimum_moves: 0,
+        creature_count: 10,
+        hit_points: 80,
+    },
+    DosCreatureSpec {
+        name: "Python",
+        tile: TileId(204),
+        minimum_moves: 0,
+        creature_count: 12,
+        hit_points: 48,
+    },
+    DosCreatureSpec {
+        name: "Ettin",
+        tile: TileId(208),
+        minimum_moves: 20_001,
+        creature_count: 6,
+        hit_points: 112,
+    },
+    DosCreatureSpec {
+        name: "Headless",
+        tile: TileId(212),
+        minimum_moves: 20_001,
+        creature_count: 8,
+        hit_points: 64,
+    },
+    DosCreatureSpec {
+        name: "Cyclops",
+        tile: TileId(216),
+        minimum_moves: 20_001,
+        creature_count: 6,
+        hit_points: 128,
+    },
+    DosCreatureSpec {
+        name: "Wisp",
+        tile: TileId(220),
+        minimum_moves: 20_001,
+        creature_count: 12,
+        hit_points: 64,
+    },
+    DosCreatureSpec {
+        name: "Mage",
+        tile: TileId(224),
+        minimum_moves: 30_001,
+        creature_count: 6,
+        hit_points: 176,
+    },
+    DosCreatureSpec {
+        name: "Liche",
+        tile: TileId(228),
+        minimum_moves: 30_001,
+        creature_count: 4,
+        hit_points: 192,
+    },
+    DosCreatureSpec {
+        name: "Lava Lizard",
+        tile: TileId(232),
+        minimum_moves: 30_001,
+        creature_count: 8,
+        hit_points: 96,
+    },
+    DosCreatureSpec {
+        name: "Zorn",
+        tile: TileId(236),
+        minimum_moves: 30_001,
+        creature_count: 4,
+        hit_points: 240,
+    },
+    DosCreatureSpec {
+        name: "Daemon",
+        tile: TileId(240),
+        minimum_moves: 30_001,
+        creature_count: 6,
+        hit_points: 112,
+    },
+    DosCreatureSpec {
+        name: "Hydra",
+        tile: TileId(244),
+        minimum_moves: 30_001,
+        creature_count: 4,
+        hit_points: 208,
+    },
+    DosCreatureSpec {
+        name: "Dragon",
+        tile: TileId(248),
+        minimum_moves: 30_001,
+        creature_count: 4,
+        hit_points: 224,
+    },
+    DosCreatureSpec {
+        name: "Balron",
+        tile: TileId(252),
+        minimum_moves: 30_001,
+        creature_count: 1,
+        hit_points: 255,
+    },
+];
 const CITY_MAP_WIDTH: u32 = 32;
 const CITY_MAP_HEIGHT: u32 = 32;
 const CITY_MAP_SIZE: usize = 1_024;
@@ -46,6 +211,7 @@ const CITY_PERSON_CONVERSATION_OFFSET: usize = 0x4e0;
 const CITY_FILE_SIZE: usize = 1_280;
 const TALK_RECORD_SIZE: usize = 288;
 const PARTY_STATE_SIZE: usize = 502;
+const PARTY_MOVES_OFFSET: usize = 0x0004;
 const PARTY_X_OFFSET: usize = 0x1d4;
 const PARTY_Y_OFFSET: usize = 0x1d5;
 const PARTY_MEMBERS_OFFSET: usize = 0x1d8;
@@ -57,146 +223,216 @@ const PARTY_MEMBER_COUNT: usize = 8;
 const PARTY_FOOD_OFFSET: usize = 0x140;
 const PARTY_GOLD_OFFSET: usize = 0x144;
 
-/// DOS files and overworld placement for one directly enterable town or castle.
+/// DOS files and placement for one town, castle, or internal floor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DosLocationSpec {
+    pub id: LocationId,
     pub name: &'static str,
     pub map_file: &'static str,
     pub talk_file: &'static str,
-    pub entrance: Position,
+    pub overworld_entrance: Option<Position>,
     pub start: Position,
     pub border_tile: TileId,
+    pub portals: &'static [LocationPortal],
 }
 
-/// Every town and castle reached directly from the DOS overworld.
-pub const DOS_SURFACE_LOCATIONS: &[DosLocationSpec] = &[
+const BRITANNIA_FIRST_FLOOR_PORTALS: &[LocationPortal] = &[
+    LocationPortal {
+        position: Position { x: 3, y: 3 },
+        destination: LocationId(56),
+        destination_position: Position { x: 3, y: 3 },
+    },
+    LocationPortal {
+        position: Position { x: 27, y: 3 },
+        destination: LocationId(56),
+        destination_position: Position { x: 27, y: 3 },
+    },
+];
+
+const BRITANNIA_SECOND_FLOOR_PORTALS: &[LocationPortal] = &[
+    LocationPortal {
+        position: Position { x: 3, y: 3 },
+        destination: LocationId(1),
+        destination_position: Position { x: 3, y: 3 },
+    },
+    LocationPortal {
+        position: Position { x: 27, y: 3 },
+        destination: LocationId(1),
+        destination_position: Position { x: 27, y: 3 },
+    },
+];
+
+/// Every DOS town, castle, and currently connected internal floor.
+pub const DOS_LOCATIONS: &[DosLocationSpec] = &[
     DosLocationSpec {
+        id: LocationId(1),
         name: "Britannia",
         map_file: "LCB_1.ULT",
         talk_file: "LCB.TLK",
-        entrance: Position { x: 86, y: 107 },
+        overworld_entrance: Some(Position { x: 86, y: 107 }),
         start: Position { x: 15, y: 30 },
         border_tile: TileId(4),
+        portals: BRITANNIA_FIRST_FLOOR_PORTALS,
     },
     DosLocationSpec {
+        id: LocationId(2),
         name: "Lycaeum",
         map_file: "LYCAEUM.ULT",
         talk_file: "LYCAEUM.TLK",
-        entrance: Position { x: 218, y: 107 },
+        overworld_entrance: Some(Position { x: 218, y: 107 }),
         start: Position { x: 15, y: 30 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(3),
         name: "Empath Abbey",
         map_file: "EMPATH.ULT",
         talk_file: "EMPATH.TLK",
-        entrance: Position { x: 28, y: 50 },
+        overworld_entrance: Some(Position { x: 28, y: 50 }),
         start: Position { x: 15, y: 30 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(4),
         name: "Serpents Hold",
         map_file: "SERPENT.ULT",
         talk_file: "SERPENT.TLK",
-        entrance: Position { x: 146, y: 241 },
+        overworld_entrance: Some(Position { x: 146, y: 241 }),
         start: Position { x: 15, y: 30 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(5),
         name: "Moonglow",
         map_file: "MOONGLOW.ULT",
         talk_file: "MOONGLOW.TLK",
-        entrance: Position { x: 232, y: 135 },
+        overworld_entrance: Some(Position { x: 232, y: 135 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(6),
         name: "Britain",
         map_file: "BRITAIN.ULT",
         talk_file: "BRITAIN.TLK",
-        entrance: Position { x: 82, y: 106 },
+        overworld_entrance: Some(Position { x: 82, y: 106 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(7),
         name: "Jhelom",
         map_file: "JHELOM.ULT",
         talk_file: "JHELOM.TLK",
-        entrance: Position { x: 36, y: 222 },
+        overworld_entrance: Some(Position { x: 36, y: 222 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(8),
         name: "Yew",
         map_file: "YEW.ULT",
         talk_file: "YEW.TLK",
-        entrance: Position { x: 58, y: 43 },
+        overworld_entrance: Some(Position { x: 58, y: 43 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(9),
         name: "Minoc",
         map_file: "MINOC.ULT",
         talk_file: "MINOC.TLK",
-        entrance: Position { x: 159, y: 20 },
+        overworld_entrance: Some(Position { x: 159, y: 20 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(10),
         name: "Trinsic",
         map_file: "TRINSIC.ULT",
         talk_file: "TRINSIC.TLK",
-        entrance: Position { x: 106, y: 184 },
+        overworld_entrance: Some(Position { x: 106, y: 184 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(11),
         name: "Skara Brae",
         map_file: "SKARA.ULT",
         talk_file: "SKARA.TLK",
-        entrance: Position { x: 22, y: 128 },
+        overworld_entrance: Some(Position { x: 22, y: 128 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(12),
         name: "Magincia",
         map_file: "MAGINCIA.ULT",
         talk_file: "MAGINCIA.TLK",
-        entrance: Position { x: 187, y: 169 },
+        overworld_entrance: Some(Position { x: 187, y: 169 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(13),
         name: "Paws",
         map_file: "PAWS.ULT",
         talk_file: "PAWS.TLK",
-        entrance: Position { x: 98, y: 145 },
+        overworld_entrance: Some(Position { x: 98, y: 145 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(14),
         name: "Buccaneers Den",
         map_file: "DEN.ULT",
         talk_file: "DEN.TLK",
-        entrance: Position { x: 136, y: 158 },
+        overworld_entrance: Some(Position { x: 136, y: 158 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(15),
         name: "Vesper",
         map_file: "VESPER.ULT",
         talk_file: "VESPER.TLK",
-        entrance: Position { x: 201, y: 59 },
+        overworld_entrance: Some(Position { x: 201, y: 59 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
     },
     DosLocationSpec {
+        id: LocationId(16),
         name: "Cove",
         map_file: "COVE.ULT",
         talk_file: "COVE.TLK",
-        entrance: Position { x: 136, y: 90 },
+        overworld_entrance: Some(Position { x: 136, y: 90 }),
         start: Position { x: 1, y: 15 },
         border_tile: TileId(4),
+        portals: &[],
+    },
+    DosLocationSpec {
+        id: LocationId(56),
+        name: "Britannia, Second Floor",
+        map_file: "LCB_2.ULT",
+        talk_file: "LCB.TLK",
+        overworld_entrance: None,
+        start: Position { x: 3, y: 3 },
+        border_tile: TileId(4),
+        portals: BRITANNIA_SECOND_FLOOR_PORTALS,
     },
 ];
 
@@ -614,6 +850,61 @@ pub enum WorldError {
     InvalidMap(WorldMapError),
 }
 
+/// Failures while reading or decoding a DOS `.CON` tactical map.
+#[derive(Debug)]
+pub enum CombatMapError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    InvalidLength {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidStart {
+        group: &'static str,
+        index: usize,
+        position: Position,
+    },
+    InvalidMap(WorldMapError),
+}
+
+impl Display for CombatMapError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(formatter, "could not read {}: {source}", path.display())
+            }
+            Self::InvalidLength { expected, actual } => write!(
+                formatter,
+                "combat map contains {actual} bytes; expected exactly {expected}"
+            ),
+            Self::InvalidStart {
+                group,
+                index,
+                position,
+            } => write!(
+                formatter,
+                "combat {group} start {} at ({}, {}) lies outside the 11x11 map",
+                index + 1,
+                position.x,
+                position.y
+            ),
+            Self::InvalidMap(source) => write!(formatter, "invalid decoded combat map: {source}"),
+        }
+    }
+}
+
+impl Error for CombatMapError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::InvalidMap(source) => Some(source),
+            Self::InvalidLength { .. } | Self::InvalidStart { .. } => None,
+        }
+    }
+}
+
 impl Display for WorldError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -675,6 +966,7 @@ impl Error for CityMapError {
 /// Imported gameplay state shared by `PARTY.NEW` and `PARTY.SAV`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartyState {
+    pub moves: u32,
     pub position: Position,
     pub transport: TransportMode,
     pub transport_tile: TileId,
@@ -703,6 +995,8 @@ pub enum PartyError {
     InvalidLength { expected: usize, actual: usize },
     InvalidMemberCount(u16),
     UnknownStatus { member: usize, value: u8 },
+    UnknownWeapon { member: usize, value: u16 },
+    UnknownProfession { member: usize, value: u8 },
     UnknownTransport(u16),
 }
 
@@ -727,6 +1021,16 @@ impl Display for PartyError {
                 "party member {} has unknown status byte {value:#04x}",
                 member + 1
             ),
+            Self::UnknownWeapon { member, value } => write!(
+                formatter,
+                "party member {} has unknown weapon value {value}",
+                member + 1
+            ),
+            Self::UnknownProfession { member, value } => write!(
+                formatter,
+                "party member {} has unknown profession value {value}",
+                member + 1
+            ),
             Self::UnknownTransport(transport) => {
                 write!(formatter, "unknown DOS transport value {transport:#06x}")
             }
@@ -741,6 +1045,8 @@ impl Error for PartyError {
             Self::InvalidLength { .. }
             | Self::InvalidMemberCount(_)
             | Self::UnknownStatus { .. }
+            | Self::UnknownWeapon { .. }
+            | Self::UnknownProfession { .. }
             | Self::UnknownTransport(_) => None,
         }
     }
@@ -972,43 +1278,34 @@ pub fn decode_new_game_content(bytes: &[u8]) -> Result<NewGameContent, IntroErro
 
     Ok(NewGameContent {
         questions,
-        professions: [
-            NewGameProfession {
-                position: Position { x: 231, y: 136 },
-                hit_points: 200,
-            },
-            NewGameProfession {
-                position: Position { x: 83, y: 105 },
-                hit_points: 300,
-            },
-            NewGameProfession {
-                position: Position { x: 35, y: 221 },
-                hit_points: 300,
-            },
-            NewGameProfession {
-                position: Position { x: 59, y: 44 },
-                hit_points: 200,
-            },
-            NewGameProfession {
-                position: Position { x: 158, y: 21 },
-                hit_points: 200,
-            },
-            NewGameProfession {
-                position: Position { x: 105, y: 183 },
-                hit_points: 300,
-            },
-            NewGameProfession {
-                position: Position { x: 23, y: 129 },
-                hit_points: 200,
-            },
-            NewGameProfession {
-                position: Position { x: 186, y: 171 },
-                hit_points: 100,
-            },
-        ],
+        professions: dos_new_game_professions(),
         food_hundredths: 30_000,
         gold: 200,
     })
+}
+
+fn dos_new_game_professions() -> [NewGameProfession; 8] {
+    [
+        (231, 136, 200, 32, "Staff", 16, 1),
+        (83, 105, 300, 33, "Sling", 32, 11),
+        (35, 221, 300, 34, "Axe", 48, 1),
+        (59, 44, 200, 35, "Dagger", 24, 1),
+        (158, 21, 200, 36, "Mace", 40, 1),
+        (105, 183, 300, 37, "Sword", 64, 1),
+        (23, 129, 200, 38, "Sword", 64, 1),
+        (186, 171, 100, 39, "Staff", 16, 1),
+    ]
+    .map(
+        |(x, y, hit_points, tile, weapon, damage, range)| NewGameProfession {
+            position: Position { x, y },
+            hit_points,
+            combat_tile: TileId(tile),
+            weapon_name: weapon.to_owned(),
+            attack_damage: damage,
+            attack_range: range,
+            attacks_through_party: false,
+        },
+    )
 }
 
 /// Loads the authentic DOS gameplay frame, menu, abacus, and virtue-card artwork.
@@ -1290,17 +1587,111 @@ pub fn decode_world_map(bytes: &[u8]) -> Result<WorldMap, WorldError> {
     WorldMap::new(WORLD_MAP_WIDTH, WORLD_MAP_HEIGHT, tiles).map_err(WorldError::InvalidMap)
 }
 
-/// Loads every town and castle reached directly from the DOS overworld.
+/// Loads the supported DOS surface creatures and terrain-matched tactical maps.
+///
+/// # Errors
+///
+/// Returns [`CombatMapError`] if a required `.CON` file cannot be read or decoded.
+pub fn load_surface_encounters(
+    game_directory: impl AsRef<Path>,
+) -> Result<Vec<EncounterDefinition>, CombatMapError> {
+    let game_directory = game_directory.as_ref();
+    let mut encounters =
+        Vec::with_capacity(DOS_SURFACE_BATTLEFIELDS.len() * DOS_SURFACE_CREATURES.len());
+    for battlefield in DOS_SURFACE_BATTLEFIELDS {
+        let path = game_directory.join(battlefield.file);
+        let bytes = fs::read(&path).map_err(|source| CombatMapError::Io { path, source })?;
+        let combat_map = decode_combat_map(&bytes)?;
+        for creature in DOS_SURFACE_CREATURES {
+            encounters.push(EncounterDefinition {
+                name: creature.name.to_owned(),
+                tile: creature.tile,
+                surface_tiles: vec![battlefield.surface_tile],
+                minimum_moves: creature.minimum_moves,
+                creature_count: creature.creature_count,
+                hit_points: creature.hit_points,
+                combat_map: combat_map.clone(),
+            });
+        }
+    }
+    Ok(encounters)
+}
+
+/// Decodes the placement tables and 11×11 tile grid in a DOS `.CON` file.
+///
+/// # Errors
+///
+/// Returns [`CombatMapError`] unless `bytes` has the exact 192-byte layout and all
+/// creature and party starting coordinates lie inside the tactical map.
+pub fn decode_combat_map(bytes: &[u8]) -> Result<CombatMap, CombatMapError> {
+    if bytes.len() != COMBAT_MAP_SIZE {
+        return Err(CombatMapError::InvalidLength {
+            expected: COMBAT_MAP_SIZE,
+            actual: bytes.len(),
+        });
+    }
+    let creature_starts = decode_combat_starts(
+        bytes,
+        COMBAT_CREATURE_X_OFFSET,
+        COMBAT_CREATURE_Y_OFFSET,
+        COMBAT_CREATURE_COUNT,
+        "creature",
+    )?;
+    let party_starts = decode_combat_starts(
+        bytes,
+        COMBAT_PARTY_X_OFFSET,
+        COMBAT_PARTY_Y_OFFSET,
+        COMBAT_PARTY_COUNT,
+        "party",
+    )?;
+    let tiles = bytes[COMBAT_TILES_OFFSET..COMBAT_TILES_OFFSET + COMBAT_TILE_COUNT]
+        .iter()
+        .map(|byte| TileId(u16::from(*byte)))
+        .collect();
+    let map = WorldMap::new(COMBAT_MAP_WIDTH, COMBAT_MAP_HEIGHT, tiles)
+        .map_err(CombatMapError::InvalidMap)?;
+    Ok(CombatMap {
+        map,
+        creature_starts,
+        party_starts,
+    })
+}
+
+fn decode_combat_starts(
+    bytes: &[u8],
+    x_offset: usize,
+    y_offset: usize,
+    count: usize,
+    group: &'static str,
+) -> Result<Vec<Position>, CombatMapError> {
+    (0..count)
+        .map(|index| {
+            let position = Position {
+                x: u32::from(bytes[x_offset + index]),
+                y: u32::from(bytes[y_offset + index]),
+            };
+            if position.x >= COMBAT_MAP_WIDTH || position.y >= COMBAT_MAP_HEIGHT {
+                Err(CombatMapError::InvalidStart {
+                    group,
+                    index,
+                    position,
+                })
+            } else {
+                Ok(position)
+            }
+        })
+        .collect()
+}
+
+/// Loads every supported DOS town, castle, and connected internal floor.
 ///
 /// # Errors
 ///
 /// Returns [`CityMapError`] when any required map or conversation file cannot be read,
 /// or when a map does not contain a complete 32×32 tile grid.
-pub fn load_surface_locations(
-    game_directory: impl AsRef<Path>,
-) -> Result<Vec<LocationMap>, CityMapError> {
+pub fn load_locations(game_directory: impl AsRef<Path>) -> Result<Vec<LocationMap>, CityMapError> {
     let game_directory = game_directory.as_ref();
-    DOS_SURFACE_LOCATIONS
+    DOS_LOCATIONS
         .iter()
         .map(|spec| load_location(game_directory, spec))
         .collect()
@@ -1330,12 +1721,14 @@ pub fn load_location(
     let talk = fs::read(&path).map_err(|source| CityMapError::Io { path, source })?;
     let people = decode_city_people(&bytes, &talk);
     Ok(LocationMap {
+        id: spec.id,
         name: spec.name.to_owned(),
-        entrance: spec.entrance,
+        overworld_entrance: spec.overworld_entrance,
         start: spec.start,
         border_tile: spec.border_tile,
         map,
         people,
+        portals: spec.portals.to_vec(),
     })
 }
 
@@ -1531,41 +1924,16 @@ pub fn decode_party_state(bytes: &[u8]) -> Result<PartyState, PartyError> {
 
     let mut members = Vec::with_capacity(active_member_count);
     for member_index in 0..active_member_count {
-        let offset = PARTY_HEADER_SIZE + member_index * PARTY_MEMBER_RECORD_SIZE;
-        let name = bytes[offset + 20..offset + 36]
-            .iter()
-            .copied()
-            .take_while(|byte| *byte != 0)
-            .map(|byte| {
-                if byte.is_ascii_graphic() || byte == b' ' {
-                    byte
-                } else {
-                    b'?'
-                }
-            })
-            .map(char::from)
-            .collect();
-        let status_value = bytes[offset + 38];
-        let status = match status_value {
-            b'G' => PartyStatus::Good,
-            b'P' => PartyStatus::Poisoned,
-            b'S' => PartyStatus::Sleeping,
-            b'D' => PartyStatus::Dead,
-            value => {
-                return Err(PartyError::UnknownStatus {
-                    member: member_index,
-                    value,
-                });
-            }
-        };
-        members.push(PartyMemberSummary {
-            name,
-            hit_points: u16::from_le_bytes([bytes[offset], bytes[offset + 1]]),
-            status,
-        });
+        members.push(decode_party_member(bytes, member_index)?);
     }
 
     Ok(PartyState {
+        moves: u32::from_le_bytes([
+            bytes[PARTY_MOVES_OFFSET],
+            bytes[PARTY_MOVES_OFFSET + 1],
+            bytes[PARTY_MOVES_OFFSET + 2],
+            bytes[PARTY_MOVES_OFFSET + 3],
+        ]),
         position: Position {
             x: u32::from(bytes[PARTY_X_OFFSET]),
             y: u32::from(bytes[PARTY_Y_OFFSET]),
@@ -1585,6 +1953,84 @@ pub fn decode_party_state(bytes: &[u8]) -> Result<PartyState, PartyError> {
         ]),
         gold: u16::from_le_bytes([bytes[PARTY_GOLD_OFFSET], bytes[PARTY_GOLD_OFFSET + 1]]),
     })
+}
+
+fn decode_party_member(
+    bytes: &[u8],
+    member_index: usize,
+) -> Result<PartyMemberSummary, PartyError> {
+    let offset = PARTY_HEADER_SIZE + member_index * PARTY_MEMBER_RECORD_SIZE;
+    let name = bytes[offset + 20..offset + 36]
+        .iter()
+        .copied()
+        .take_while(|byte| *byte != 0)
+        .map(|byte| {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                byte
+            } else {
+                b'?'
+            }
+        })
+        .map(char::from)
+        .collect();
+    let status = match bytes[offset + 38] {
+        b'G' => PartyStatus::Good,
+        b'P' => PartyStatus::Poisoned,
+        b'S' => PartyStatus::Sleeping,
+        b'D' => PartyStatus::Dead,
+        value => {
+            return Err(PartyError::UnknownStatus {
+                member: member_index,
+                value,
+            });
+        }
+    };
+    let weapon = u16::from_le_bytes([bytes[offset + 16], bytes[offset + 17]]);
+    if weapon > 15 {
+        return Err(PartyError::UnknownWeapon {
+            member: member_index,
+            value: weapon,
+        });
+    }
+    let profession = bytes[offset + 37];
+    if profession > 7 {
+        return Err(PartyError::UnknownProfession {
+            member: member_index,
+            value: profession,
+        });
+    }
+    let (weapon_name, attack_damage, attack_range, attacks_through_party) = weapon_profile(weapon);
+    Ok(PartyMemberSummary {
+        name,
+        hit_points: u16::from_le_bytes([bytes[offset], bytes[offset + 1]]),
+        status,
+        combat_tile: TileId(32 + u16::from(profession)),
+        weapon_name: weapon_name.to_owned(),
+        attack_damage,
+        attack_range,
+        attacks_through_party,
+    })
+}
+
+const fn weapon_profile(weapon: u16) -> (&'static str, u16, u32, bool) {
+    match weapon {
+        1 => ("Staff", 16, 1, false),
+        2 => ("Dagger", 24, COMBAT_MAP_WIDTH, false),
+        3 => ("Sling", 32, COMBAT_MAP_WIDTH, false),
+        4 => ("Mace", 40, 1, false),
+        5 => ("Axe", 48, 1, false),
+        6 => ("Sword", 64, 1, false),
+        7 => ("Bow", 40, COMBAT_MAP_WIDTH, false),
+        8 => ("Crossbow", 56, COMBAT_MAP_WIDTH, false),
+        9 => ("Flaming Oil", 64, COMBAT_MAP_WIDTH - 2, false),
+        10 => ("Halberd", 96, 2, true),
+        11 => ("Magic Axe", 96, COMBAT_MAP_WIDTH, false),
+        12 => ("Magic Sword", 128, 1, false),
+        13 => ("Magic Bow", 80, COMBAT_MAP_WIDTH, false),
+        14 => ("Magic Wand", 160, COMBAT_MAP_WIDTH, false),
+        15 => ("Mystic Sword", 255, 1, false),
+        _ => ("Hands", 8, 1, false),
+    }
 }
 
 /// Builds the DOS surface movement table used by the original tile set.
@@ -1869,6 +2315,76 @@ mod tests {
     }
 
     #[test]
+    fn decodes_dos_combat_map_and_start_tables() {
+        let mut source = vec![0; COMBAT_MAP_SIZE];
+        for index in 0..COMBAT_CREATURE_COUNT {
+            source[COMBAT_CREATURE_X_OFFSET + index] = u8::try_from(index % 11).unwrap();
+            source[COMBAT_CREATURE_Y_OFFSET + index] = u8::try_from(index / 2 % 11).unwrap();
+        }
+        for index in 0..COMBAT_PARTY_COUNT {
+            source[COMBAT_PARTY_X_OFFSET + index] = u8::try_from(index + 1).unwrap();
+            source[COMBAT_PARTY_Y_OFFSET + index] = 9;
+        }
+        source[COMBAT_TILES_OFFSET + 3 * 11 + 5] = 55;
+
+        let combat = decode_combat_map(&source).unwrap();
+
+        assert_eq!(combat.map.width(), 11);
+        assert_eq!(combat.map.height(), 11);
+        assert_eq!(combat.map.tile(5, 3), Some(TileId(55)));
+        assert_eq!(combat.creature_starts[0], Position { x: 0, y: 0 });
+        assert_eq!(combat.party_starts[7], Position { x: 8, y: 9 });
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_combat_start() {
+        let mut source = vec![0; COMBAT_MAP_SIZE];
+        source[COMBAT_PARTY_X_OFFSET] = 11;
+
+        let error = decode_combat_map(&source).unwrap_err();
+
+        assert!(matches!(
+            error,
+            CombatMapError::InvalidStart {
+                group: "party",
+                index: 0,
+                position: Position { x: 11, y: 0 }
+            }
+        ));
+    }
+
+    #[test]
+    fn loads_each_surface_creature_for_every_supported_battlefield() {
+        let temporary = TempDirectory::new();
+        for battlefield in DOS_SURFACE_BATTLEFIELDS {
+            fs::write(temporary.0.join(battlefield.file), vec![0; COMBAT_MAP_SIZE]).unwrap();
+        }
+
+        let encounters = load_surface_encounters(&temporary.0).unwrap();
+        let names = encounters
+            .iter()
+            .map(|encounter| encounter.name.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let terrains = encounters
+            .iter()
+            .flat_map(|encounter| encounter.surface_tiles.iter().map(|tile| tile.0))
+            .collect::<std::collections::HashSet<_>>();
+
+        assert_eq!(encounters.len(), 80);
+        assert_eq!(names.len(), 16);
+        assert_eq!(terrains.len(), 5);
+        assert!(names.contains("Orc"));
+        assert!(names.contains("Balron"));
+        assert_eq!(
+            encounters
+                .iter()
+                .find(|encounter| encounter.name == "Python")
+                .map(|encounter| encounter.tile),
+            Some(TileId(204))
+        );
+    }
+
+    #[test]
     fn decodes_row_major_city_map_before_npc_records() {
         let mut source = vec![0; CITY_MAP_SIZE + 256];
         source[3 * 32 + 5] = 42;
@@ -1940,44 +2456,78 @@ mod tests {
         fs::write(temporary.0.join("TEST.ULT"), city).unwrap();
         fs::write(temporary.0.join("TEST.TLK"), []).unwrap();
         let spec = DosLocationSpec {
+            id: LocationId(42),
             name: "Test",
             map_file: "TEST.ULT",
             talk_file: "TEST.TLK",
-            entrance: Position { x: 7, y: 8 },
+            overworld_entrance: Some(Position { x: 7, y: 8 }),
             start: Position { x: 9, y: 10 },
             border_tile: TileId(4),
+            portals: &[],
         };
 
         let location = load_location(&temporary.0, &spec).unwrap();
 
+        assert_eq!(location.id, LocationId(42));
         assert_eq!(location.name, "Test");
-        assert_eq!(location.entrance, Position { x: 7, y: 8 });
+        assert_eq!(location.overworld_entrance, Some(Position { x: 7, y: 8 }));
         assert_eq!(location.start, Position { x: 9, y: 10 });
         assert_eq!(location.people.len(), 1);
         assert_eq!(location.people[0].movement, PersonMovement::Wander);
     }
 
     #[test]
-    fn surface_location_catalog_has_unique_entrances_and_files() {
-        let mut entrances = DOS_SURFACE_LOCATIONS
+    fn location_catalog_has_unique_ids_entrances_and_files() {
+        let mut ids = DOS_LOCATIONS
             .iter()
-            .map(|location| location.entrance)
+            .map(|location| location.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        let mut entrances = DOS_LOCATIONS
+            .iter()
+            .filter_map(|location| location.overworld_entrance)
             .collect::<Vec<_>>();
         entrances.sort_unstable_by_key(|position| (position.y, position.x));
         entrances.dedup();
-        let mut map_files = DOS_SURFACE_LOCATIONS
+        let mut map_files = DOS_LOCATIONS
             .iter()
             .map(|location| location.map_file)
             .collect::<Vec<_>>();
         map_files.sort_unstable();
         map_files.dedup();
 
-        assert_eq!(DOS_SURFACE_LOCATIONS.len(), 16);
-        assert_eq!(entrances.len(), DOS_SURFACE_LOCATIONS.len());
-        assert_eq!(map_files.len(), DOS_SURFACE_LOCATIONS.len());
-        assert!(DOS_SURFACE_LOCATIONS.iter().all(|location| {
+        assert_eq!(DOS_LOCATIONS.len(), 17);
+        assert_eq!(ids.len(), DOS_LOCATIONS.len());
+        assert_eq!(entrances.len(), 16);
+        assert_eq!(map_files.len(), DOS_LOCATIONS.len());
+        assert!(DOS_LOCATIONS.iter().all(|location| {
             location.start.x < CITY_MAP_WIDTH && location.start.y < CITY_MAP_HEIGHT
         }));
+
+        let first_floor = DOS_LOCATIONS
+            .iter()
+            .find(|location| location.id == LocationId(1))
+            .unwrap();
+        let second_floor = DOS_LOCATIONS
+            .iter()
+            .find(|location| location.id == LocationId(56))
+            .unwrap();
+        assert_eq!(first_floor.portals.len(), 2);
+        assert!(
+            first_floor
+                .portals
+                .iter()
+                .all(|portal| portal.destination == second_floor.id)
+        );
+        assert!(second_floor.overworld_entrance.is_none());
+        assert_eq!(second_floor.portals.len(), 2);
+        assert!(
+            second_floor
+                .portals
+                .iter()
+                .all(|portal| portal.destination == first_floor.id)
+        );
     }
 
     #[test]
@@ -2007,6 +2557,8 @@ mod tests {
         let mut party = vec![0; PARTY_STATE_SIZE];
         party[PARTY_X_OFFSET] = 86;
         party[PARTY_Y_OFFSET] = 108;
+        party[PARTY_MOVES_OFFSET..PARTY_MOVES_OFFSET + 4]
+            .copy_from_slice(&23_456_u32.to_le_bytes());
         party[PARTY_TRANSPORT_OFFSET..PARTY_TRANSPORT_OFFSET + 2]
             .copy_from_slice(&0x001f_u16.to_le_bytes());
         party[PARTY_LOCATION_OFFSET..PARTY_LOCATION_OFFSET + 2]
@@ -2014,6 +2566,7 @@ mod tests {
 
         let state = decode_party_state(&party).unwrap();
 
+        assert_eq!(state.moves, 23_456);
         assert_eq!(state.position, Position { x: 86, y: 108 });
         assert_eq!(state.transport, TransportMode::Foot);
         assert_eq!(state.transport_tile, TileId(0x1f));
@@ -2032,7 +2585,9 @@ mod tests {
 
         let first = PARTY_HEADER_SIZE;
         party[first..first + 2].copy_from_slice(&200_u16.to_le_bytes());
+        party[first + 16..first + 18].copy_from_slice(&3_u16.to_le_bytes());
         party[first + 20..first + 25].copy_from_slice(b"Iolo\0");
+        party[first + 37] = 5;
         party[first + 38] = b'G';
         let second = PARTY_HEADER_SIZE + PARTY_MEMBER_RECORD_SIZE;
         party[second..second + 2].copy_from_slice(&150_u16.to_le_bytes());
@@ -2044,6 +2599,11 @@ mod tests {
         assert_eq!(state.members.len(), 2);
         assert_eq!(state.members[0].name, "Iolo");
         assert_eq!(state.members[0].hit_points, 200);
+        assert_eq!(state.members[0].combat_tile, TileId(37));
+        assert_eq!(state.members[0].weapon_name, "Sling");
+        assert_eq!(state.members[0].attack_damage, 32);
+        assert_eq!(state.members[0].attack_range, 11);
+        assert!(!state.members[0].attacks_through_party);
         assert_eq!(state.members[1].status, PartyStatus::Poisoned);
         assert_eq!(state.food_hundredths, 12_345);
         assert_eq!(state.gold, 678);

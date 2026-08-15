@@ -28,6 +28,7 @@ pub enum Action {
     MoveEast,
     MoveWest,
     Confirm,
+    Attack,
     Talk,
     Cancel,
     Backspace,
@@ -100,10 +101,15 @@ pub struct PartyMemberSummary {
     pub name: String,
     pub hit_points: u16,
     pub status: PartyStatus,
+    pub combat_tile: TileId,
+    pub weapon_name: String,
+    pub attack_damage: u16,
+    pub attack_range: u32,
+    pub attacks_through_party: bool,
 }
 
 /// Release-neutral data used by the always-visible gameplay status area.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PartyOverview {
     pub members: Vec<PartyMemberSummary>,
     pub food_hundredths: u32,
@@ -111,10 +117,15 @@ pub struct PartyOverview {
 }
 
 /// Starting values selected by the result of a release-specific new-game questionnaire.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewGameProfession {
     pub position: Position,
     pub hit_points: u16,
+    pub combat_tile: TileId,
+    pub weapon_name: String,
+    pub attack_damage: u16,
+    pub attack_range: u32,
+    pub attacks_through_party: bool,
 }
 
 /// Imported text and starting values needed for a complete new-game flow.
@@ -272,15 +283,49 @@ pub struct Position {
     pub y: u32,
 }
 
-/// A bounded location entered from a position on the wrapping overworld.
+/// Release-neutral identity of one bounded location or floor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LocationId(pub u16);
+
+/// A connection from one tile in a bounded location to another location and tile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocationPortal {
+    pub position: Position,
+    pub destination: LocationId,
+    pub destination_position: Position,
+}
+
+/// Release-neutral tactical map and starting positions for one combat layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CombatMap {
+    pub map: WorldMap,
+    pub creature_starts: Vec<Position>,
+    pub party_starts: Vec<Position>,
+}
+
+/// Adapter-provided creature and battlefield data for one surface encounter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncounterDefinition {
+    pub name: String,
+    pub tile: TileId,
+    pub surface_tiles: Vec<TileId>,
+    pub minimum_moves: u32,
+    pub creature_count: usize,
+    pub hit_points: u16,
+    pub combat_map: CombatMap,
+}
+
+/// A bounded location entered from the overworld or another location.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocationMap {
+    pub id: LocationId,
     pub name: String,
-    pub entrance: Position,
+    pub overworld_entrance: Option<Position>,
     pub start: Position,
     pub border_tile: TileId,
     pub map: WorldMap,
     pub people: Vec<LocationPerson>,
+    pub portals: Vec<LocationPortal>,
 }
 
 /// A person placed on a bounded location map.
@@ -704,6 +749,18 @@ impl<'a> Framebuffer<'a> {
         self.pixels[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&color);
     }
 
+    fn invert_rectangle(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        for pixel_y in y..y.saturating_add(height).min(self.height) {
+            for pixel_x in x..x.saturating_add(width).min(self.width) {
+                let offset = usize::try_from(pixel_y).expect("u32 fits in usize") * self.stride
+                    + usize::try_from(pixel_x).expect("u32 fits in usize") * BYTES_PER_PIXEL;
+                for component in &mut self.pixels[offset..offset + 3] {
+                    *component = 255 - *component;
+                }
+            }
+        }
+    }
+
     fn draw_tile(&mut self, tiles: &TileSet, tile: TileId, destination_x: u32, destination_y: u32) {
         for y in 0..tiles.tile_height() {
             for x in 0..tiles.tile_width() {
@@ -782,6 +839,7 @@ impl Error for RenderError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoadWorldError {
     WorldUnavailable,
+    DuplicateLocationId(LocationId),
     PositionOutsideMap { position: Position },
     MissingTile { tile: TileId, tile_count: usize },
     MissingMovementRule { tile: TileId, rule_count: usize },
@@ -791,6 +849,9 @@ impl Display for LoadWorldError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::WorldUnavailable => formatter.write_str("the overworld must be loaded first"),
+            Self::DuplicateLocationId(id) => {
+                write!(formatter, "location ID {} is already installed", id.0)
+            }
             Self::PositionOutsideMap { position } => write!(
                 formatter,
                 "initial position ({}, {}) lies outside the world map",
@@ -822,7 +883,42 @@ struct LoadedWorld {
     movement_rules: MovementRules,
     locations: Vec<LocationMap>,
     active_location: Option<ActiveLocation>,
+    encounters: Vec<EncounterDefinition>,
+    surface_creatures: Vec<SurfaceCreature>,
+    combat: Option<CombatState>,
+    moves: u32,
     npc_random_state: u64,
+    animation_random_state: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SurfaceCreature {
+    encounter_index: usize,
+    position: Position,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CombatEnemy {
+    position: Position,
+    hit_points: u16,
+    frame: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CombatPartyMember {
+    member_index: usize,
+    position: Position,
+    retreated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CombatState {
+    encounter_index: usize,
+    surface_position: Position,
+    party_members: Vec<CombatPartyMember>,
+    active_party_slot: usize,
+    enemies: Vec<CombatEnemy>,
+    awaiting_attack_direction: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -854,7 +950,6 @@ enum ConversationStage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct GameplayUi {
     font: BitmapFont,
-    party: PartyOverview,
     graphics: Option<UiGraphics>,
 }
 
@@ -882,14 +977,22 @@ pub enum ActionOutcome {
     Moved { from: Position, to: Position },
     Blocked { destination: Position, tile: TileId },
     EnteredLocation,
+    TraversedPortal,
     ExitedLocation,
     Talked,
+    CombatStarted,
+    Attacked,
+    CombatWon,
+    Retreated,
+    FledCombat,
+    PartyDefeated,
 }
 
 /// Minimal canonical world state and renderer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Engine {
     world: Option<LoadedWorld>,
+    party: PartyOverview,
     ui: Option<GameplayUi>,
     ui_state: UiState,
     messages: Vec<String>,
@@ -943,7 +1046,12 @@ impl Engine {
             movement_rules,
             locations: Vec::new(),
             active_location: None,
+            encounters: Vec::new(),
+            surface_creatures: Vec::new(),
+            combat: None,
+            moves: 0,
             npc_random_state: 0x4d59_5df4_d0f3_3173,
+            animation_random_state: 0x91e1_0da5_c79e_7b1d,
         });
         Ok(())
     }
@@ -957,20 +1065,27 @@ impl Engine {
         })
     }
 
-    /// Installs a bounded location that can be entered from the overworld.
+    /// Installs a bounded location that can be entered from the overworld or a portal.
     ///
     /// # Errors
     ///
-    /// Returns [`LoadWorldError`] if the overworld is unavailable, either endpoint is
-    /// outside its map, or the location references presentation data that is unavailable.
+    /// Returns [`LoadWorldError`] if the overworld is unavailable, the ID is already in
+    /// use, an endpoint is outside its map, or presentation data is unavailable.
     pub fn install_location(&mut self, location: LocationMap) -> Result<(), LoadWorldError> {
         let Some(world) = &mut self.world else {
             return Err(LoadWorldError::WorldUnavailable);
         };
-        if location.entrance.x >= world.map.width() || location.entrance.y >= world.map.height() {
-            return Err(LoadWorldError::PositionOutsideMap {
-                position: location.entrance,
-            });
+        if world
+            .locations
+            .iter()
+            .any(|installed| installed.id == location.id)
+        {
+            return Err(LoadWorldError::DuplicateLocationId(location.id));
+        }
+        if let Some(entrance) = location.overworld_entrance
+            && (entrance.x >= world.map.width() || entrance.y >= world.map.height())
+        {
+            return Err(LoadWorldError::PositionOutsideMap { position: entrance });
         }
         if location.start.x >= location.map.width() || location.start.y >= location.map.height() {
             return Err(LoadWorldError::PositionOutsideMap {
@@ -985,6 +1100,16 @@ impl Engine {
         }) {
             return Err(LoadWorldError::PositionOutsideMap {
                 position: person.position,
+            });
+        }
+        if let Some(portal) = location.portals.iter().find(|portal| {
+            location
+                .map
+                .tile(portal.position.x, portal.position.y)
+                .is_none()
+        }) {
+            return Err(LoadWorldError::PositionOutsideMap {
+                position: portal.position,
             });
         }
         let maximum_person_tile = location
@@ -1015,13 +1140,101 @@ impl Engine {
         Ok(())
     }
 
+    /// Installs the imported canonical move counter used by release rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadWorldError::WorldUnavailable`] before a world is loaded.
+    pub fn set_move_count(&mut self, moves: u32) -> Result<(), LoadWorldError> {
+        let Some(world) = &mut self.world else {
+            return Err(LoadWorldError::WorldUnavailable);
+        };
+        world.moves = moves;
+        Ok(())
+    }
+
+    /// Installs adapter-provided creature and tactical-map data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadWorldError`] if the overworld is unavailable or encounter data
+    /// references a missing tile, movement rule, or out-of-bounds starting position.
+    pub fn install_encounter(
+        &mut self,
+        encounter: EncounterDefinition,
+    ) -> Result<(), LoadWorldError> {
+        let Some(world) = &mut self.world else {
+            return Err(LoadWorldError::WorldUnavailable);
+        };
+        let maximum_creature_frame = encounter.tile.0.saturating_add(3);
+        let maximum_tile = encounter
+            .combat_map
+            .map
+            .maximum_tile_id()
+            .0
+            .max(maximum_creature_frame)
+            .max(
+                encounter
+                    .surface_tiles
+                    .iter()
+                    .map(|tile| tile.0)
+                    .max()
+                    .unwrap_or_default(),
+            );
+        if usize::from(maximum_tile) >= world.tiles.len() {
+            return Err(LoadWorldError::MissingTile {
+                tile: TileId(maximum_tile),
+                tile_count: world.tiles.len(),
+            });
+        }
+        let maximum_rule_tile = encounter
+            .surface_tiles
+            .iter()
+            .map(|tile| tile.0)
+            .max()
+            .unwrap_or_default()
+            .max(encounter.combat_map.map.maximum_tile_id().0);
+        if usize::from(maximum_rule_tile) >= world.movement_rules.len() {
+            return Err(LoadWorldError::MissingMovementRule {
+                tile: TileId(maximum_rule_tile),
+                rule_count: world.movement_rules.len(),
+            });
+        }
+        if let Some(position) = encounter
+            .combat_map
+            .creature_starts
+            .iter()
+            .chain(&encounter.combat_map.party_starts)
+            .find(|position| {
+                encounter
+                    .combat_map
+                    .map
+                    .tile(position.x, position.y)
+                    .is_none()
+            })
+            .copied()
+        {
+            return Err(LoadWorldError::PositionOutsideMap { position });
+        }
+        world.encounters.push(encounter);
+        Ok(())
+    }
+
+    /// Returns whether the party is currently on a tactical combat map.
+    #[must_use]
+    pub fn in_combat(&self) -> bool {
+        self.world
+            .as_ref()
+            .is_some_and(|world| world.combat.is_some())
+    }
+
     /// Installs the imported bitmap font and party overview used by the gameplay UI.
     pub fn install_gameplay_ui(&mut self, font: BitmapFont, party: PartyOverview) {
         self.ui_state.mode = UiMode::StartupMenu;
         self.ui_state.menu_selection = usize::from(party.members.is_empty());
+        self.party = party;
         self.ui = Some(GameplayUi {
             font,
-            party,
             graphics: None,
         });
     }
@@ -1056,10 +1269,44 @@ impl Engine {
         &self.messages
     }
 
+    /// Returns the canonical party resources and visible member state.
+    #[must_use]
+    pub const fn party(&self) -> &PartyOverview {
+        &self.party
+    }
+
+    /// Advances presentation animation without advancing gameplay state.
+    ///
+    /// Frontends can call this at four ticks per second. The return value reports
+    /// whether a visible frame changed and therefore needs repainting.
+    pub fn advance_animation(&mut self) -> bool {
+        let Some(world) = &mut self.world else {
+            return false;
+        };
+        let Some(combat) = &mut world.combat else {
+            return false;
+        };
+        let mut changed = false;
+        for enemy in &mut combat.enemies {
+            if next_npc_random(&mut world.animation_random_state, 100) < 50 {
+                enemy.frame = (enemy.frame + 1) % 4;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Advances the canonical state in response to a semantic input action.
     pub fn update(&mut self, action: Action) -> ActionOutcome {
         if self.ui.is_some() && self.ui_state.mode != UiMode::Gameplay {
             return self.update_interface(action);
+        }
+        if self
+            .world
+            .as_ref()
+            .is_some_and(|world| world.combat.is_some())
+        {
+            return self.update_combat(action);
         }
         if self.interaction.is_some() {
             return self.update_interaction(action);
@@ -1075,8 +1322,11 @@ impl Engine {
                 let outcome = self
                     .world
                     .as_mut()
-                    .map_or(ActionOutcome::Ignored, enter_location);
-                if outcome == ActionOutcome::EnteredLocation {
+                    .map_or(ActionOutcome::Ignored, enter_or_traverse_location);
+                if matches!(
+                    outcome,
+                    ActionOutcome::EnteredLocation | ActionOutcome::TraversedPortal
+                ) {
                     let name = self
                         .world
                         .as_ref()
@@ -1104,6 +1354,11 @@ impl Engine {
                 self.push_message("No one here!");
                 return ActionOutcome::Ignored;
             }
+            Action::Attack => {
+                self.push_message("Attack");
+                self.push_message("No enemy here!");
+                return ActionOutcome::Ignored;
+            }
             Action::Cancel => {
                 if self.ui.is_some() {
                     self.ui_state.mode = UiMode::StartupMenu;
@@ -1114,18 +1369,55 @@ impl Engine {
             Action::Backspace | Action::Text(_) => return ActionOutcome::Ignored,
         };
 
-        let outcome = self.world.as_mut().map_or(ActionOutcome::Ignored, |world| {
-            let outcome = move_party(world, direction);
-            if world.active_location.is_some() {
-                advance_location_people(world);
-            }
-            outcome
-        });
+        let (outcome, combat_started) =
+            self.world
+                .as_mut()
+                .map_or((ActionOutcome::Ignored, false), |world| {
+                    let outcome = move_party(world, direction);
+                    if world.active_location.is_some() {
+                        advance_location_people(world);
+                    }
+                    let combat_started =
+                        world.active_location.is_none() && advance_surface(world, &self.party);
+                    (outcome, combat_started)
+                });
         self.push_message(command);
+        if combat_started {
+            self.announce_combat();
+            return ActionOutcome::CombatStarted;
+        }
         match outcome {
             ActionOutcome::Blocked { .. } => self.push_message("Blocked!"),
             ActionOutcome::ExitedLocation => self.push_message("Leaving..."),
             _ => {}
+        }
+        outcome
+    }
+
+    fn announce_combat(&mut self) {
+        self.push_message("**** COMBAT ****");
+        if let Some((name, weapon)) = self
+            .world
+            .as_ref()
+            .and_then(|world| active_combat_member(world, &self.party))
+            .map(|member| (member.name.clone(), member.weapon_name.clone()))
+        {
+            self.push_message(&format!("{name} with {weapon}"));
+        }
+    }
+
+    fn update_combat(&mut self, action: Action) -> ActionOutcome {
+        let mut messages = Vec::new();
+        let outcome = self.world.as_mut().map_or(ActionOutcome::Ignored, |world| {
+            update_combat_world(world, &mut self.party, action, &mut messages)
+        });
+        if outcome == ActionOutcome::PartyDefeated && self.ui.is_some() {
+            self.ui_state.mode = UiMode::StartupMenu;
+            self.ui_state.menu_selection = 1;
+            "Party defeated. Initiate a new game.".clone_into(&mut self.ui_state.notice);
+        }
+        for message in messages {
+            self.push_message(&message);
         }
         outcome
     }
@@ -1151,7 +1443,13 @@ impl Engine {
                     (0, 0)
                 };
                 if let Some(world) = &self.world {
-                    render_active_map(target, world, viewport_origin.0, viewport_origin.1);
+                    render_active_map(
+                        target,
+                        world,
+                        &self.party,
+                        viewport_origin.0,
+                        viewport_origin.1,
+                    );
                 }
                 let input = match &self.interaction {
                     Some(InteractionState::Conversation(conversation)) => {
@@ -1159,12 +1457,28 @@ impl Engine {
                     }
                     Some(InteractionState::TalkDirection) | None => None,
                 };
-                render_gameplay_ui(target, ui, &self.messages, input);
+                let active_member = self.world.as_ref().and_then(|world| {
+                    let combat = world.combat.as_ref()?;
+                    Some(
+                        combat
+                            .party_members
+                            .get(combat.active_party_slot)?
+                            .member_index,
+                    )
+                });
+                render_gameplay_ui(
+                    target,
+                    ui,
+                    &self.party,
+                    active_member,
+                    &self.messages,
+                    input,
+                );
             } else {
-                render_interface(target, ui, &self.ui_state);
+                render_interface(target, ui, &self.party, &self.ui_state);
             }
         } else if let Some(world) = &self.world {
-            render_active_map(target, world, 0, 0);
+            render_active_map(target, world, &self.party, 0, 0);
         }
         Ok(())
     }
@@ -1215,6 +1529,7 @@ impl Engine {
             | Action::MoveSouth
             | Action::MoveEast
             | Action::MoveWest
+            | Action::Attack
             | Action::Talk
             | Action::Text(_) => ActionOutcome::Ignored,
         }
@@ -1369,6 +1684,7 @@ impl Engine {
             | Action::MoveWest
             | Action::Cancel
             | Action::Backspace
+            | Action::Attack
             | Action::Talk => ActionOutcome::Ignored,
         }
     }
@@ -1377,9 +1693,10 @@ impl Engine {
         match item {
             0 => {
                 let has_party = self
-                    .ui
-                    .as_ref()
-                    .is_some_and(|ui| !ui.party.members.is_empty());
+                    .party
+                    .members
+                    .iter()
+                    .any(|member| member.status != PartyStatus::Dead && member.hit_points > 0);
                 if has_party {
                     self.ui_state.mode = UiMode::Gameplay;
                 } else {
@@ -1435,6 +1752,7 @@ impl Engine {
             | Action::MoveEast
             | Action::MoveWest
             | Action::Confirm
+            | Action::Attack
             | Action::Talk
             | Action::Text(_) => ActionOutcome::Ignored,
         }
@@ -1463,7 +1781,9 @@ impl Engine {
                 self.ui_state.mode = UiMode::NewGameName;
                 ActionOutcome::UiChanged
             }
-            Action::Backspace | Action::Talk | Action::Text(_) => ActionOutcome::Ignored,
+            Action::Attack | Action::Backspace | Action::Talk | Action::Text(_) => {
+                ActionOutcome::Ignored
+            }
         }
     }
 
@@ -1514,7 +1834,9 @@ impl Engine {
                 self.ui_state.mode = UiMode::StartupMenu;
                 ActionOutcome::UiChanged
             }
-            Action::Backspace | Action::Talk | Action::Text(_) => ActionOutcome::Ignored,
+            Action::Attack | Action::Backspace | Action::Talk | Action::Text(_) => {
+                ActionOutcome::Ignored
+            }
         }
     }
 
@@ -1547,36 +1869,48 @@ impl Engine {
             self.ui_state.mode = UiMode::StartupMenu;
             return;
         };
-        let profession = content.professions[profession_index];
+        let profession = content.professions[profession_index].clone();
         if let Some(world) = &mut self.world {
             world.position = profession.position;
             world.transport = TransportMode::Foot;
             world.avatar_tile = TileId(0x1f);
+            world.active_location = None;
+            world.surface_creatures.clear();
+            world.combat = None;
+            world.moves = 0;
         }
-        if let Some(ui) = &mut self.ui {
-            ui.party = PartyOverview {
-                members: vec![PartyMemberSummary {
-                    name: self.ui_state.name.clone(),
-                    hit_points: profession.hit_points,
-                    status: PartyStatus::Good,
-                }],
-                food_hundredths: content.food_hundredths,
-                gold: content.gold,
-            };
-        }
+        self.party = PartyOverview {
+            members: vec![PartyMemberSummary {
+                name: self.ui_state.name.clone(),
+                hit_points: profession.hit_points,
+                status: PartyStatus::Good,
+                combat_tile: profession.combat_tile,
+                weapon_name: profession.weapon_name.clone(),
+                attack_damage: profession.attack_damage,
+                attack_range: profession.attack_range,
+                attacks_through_party: profession.attacks_through_party,
+            }],
+            food_hundredths: content.food_hundredths,
+            gold: content.gold,
+        };
         self.messages.clear();
         self.ui_state.mode = UiMode::Gameplay;
     }
 }
 
-fn enter_location(world: &mut LoadedWorld) -> ActionOutcome {
+fn enter_or_traverse_location(world: &mut LoadedWorld) -> ActionOutcome {
     if world.active_location.is_some() {
-        return ActionOutcome::Ignored;
+        traverse_location_portal(world)
+    } else {
+        enter_location(world)
     }
+}
+
+fn enter_location(world: &mut LoadedWorld) -> ActionOutcome {
     let Some(index) = world
         .locations
         .iter()
-        .position(|location| location.entrance == world.position)
+        .position(|location| location.overworld_entrance == Some(world.position))
     else {
         return ActionOutcome::Ignored;
     };
@@ -1585,6 +1919,44 @@ fn enter_location(world: &mut LoadedWorld) -> ActionOutcome {
         position: world.locations[index].start,
     });
     ActionOutcome::EnteredLocation
+}
+
+fn traverse_location_portal(world: &mut LoadedWorld) -> ActionOutcome {
+    let Some(active) = world.active_location else {
+        return ActionOutcome::Ignored;
+    };
+    let Some(portal) = world.locations[active.index]
+        .portals
+        .iter()
+        .find(|portal| portal.position == active.position)
+        .copied()
+    else {
+        return ActionOutcome::Ignored;
+    };
+    let Some(destination_index) = world
+        .locations
+        .iter()
+        .position(|location| location.id == portal.destination)
+    else {
+        return ActionOutcome::Ignored;
+    };
+    let destination = &world.locations[destination_index];
+    if destination
+        .map
+        .tile(portal.destination_position.x, portal.destination_position.y)
+        .is_none()
+        || destination
+            .people
+            .iter()
+            .any(|person| person.position == portal.destination_position)
+    {
+        return ActionOutcome::Ignored;
+    }
+    world.active_location = Some(ActiveLocation {
+        index: destination_index,
+        position: portal.destination_position,
+    });
+    ActionOutcome::TraversedPortal
 }
 
 fn active_location_name(world: &LoadedWorld) -> Option<&str> {
@@ -1598,9 +1970,12 @@ const fn action_direction(action: Action) -> Option<Direction> {
         Action::MoveSouth => Some(Direction::South),
         Action::MoveEast => Some(Direction::East),
         Action::MoveWest => Some(Direction::West),
-        Action::Confirm | Action::Talk | Action::Cancel | Action::Backspace | Action::Text(_) => {
-            None
-        }
+        Action::Confirm
+        | Action::Attack
+        | Action::Talk
+        | Action::Cancel
+        | Action::Backspace
+        | Action::Text(_) => None,
     }
 }
 
@@ -1722,8 +2097,14 @@ fn move_in_location(
         || destination_x >= i64::from(location.map.width())
         || destination_y >= i64::from(location.map.height());
     if outside {
-        world.active_location = None;
-        return ActionOutcome::ExitedLocation;
+        if location.overworld_entrance.is_some() {
+            world.active_location = None;
+            return ActionOutcome::ExitedLocation;
+        }
+        return ActionOutcome::Blocked {
+            destination: from,
+            tile: location.border_tile,
+        };
     }
     let destination = Position {
         x: u32::try_from(destination_x).expect("bounded location x fits in u32"),
@@ -1908,12 +2289,685 @@ fn bounded_step(from: Position, direction: Direction, width: u32, height: u32) -
     }
 }
 
+fn advance_surface(world: &mut LoadedWorld, party: &PartyOverview) -> bool {
+    if world.encounters.is_empty() || world.combat.is_some() {
+        return false;
+    }
+    world.moves = world.moves.saturating_add(1);
+    if world.surface_creatures.is_empty()
+        && (world.moves == 1 || next_npc_random(&mut world.npc_random_state, 8) == 0)
+    {
+        spawn_surface_creature(world);
+    }
+    if let Some(index) = world
+        .surface_creatures
+        .iter()
+        .position(|creature| creature.position == world.position)
+    {
+        return begin_combat(world, party, index);
+    }
+
+    for index in 0..world.surface_creatures.len() {
+        let from = world.surface_creatures[index].position;
+        for direction in surface_directions_toward(
+            from,
+            world.position,
+            world.map.width(),
+            world.map.height(),
+            &mut world.npc_random_state,
+        ) {
+            if try_move_surface_creature(world, index, direction) {
+                break;
+            }
+        }
+        if world.surface_creatures[index].position == world.position {
+            return begin_combat(world, party, index);
+        }
+    }
+    false
+}
+
+fn spawn_surface_creature(world: &mut LoadedWorld) {
+    let distance = 5_i64;
+    let offsets = [(distance, 0), (0, distance), (-distance, 0), (0, -distance)];
+    let first = next_npc_random(&mut world.npc_random_state, offsets.len());
+    for offset in 0..offsets.len() {
+        let (dx, dy) = offsets[(first + offset) % offsets.len()];
+        let position = Position {
+            x: u32::try_from(
+                (i64::from(world.position.x) + dx).rem_euclid(i64::from(world.map.width())),
+            )
+            .expect("wrapped surface x fits in u32"),
+            y: u32::try_from(
+                (i64::from(world.position.y) + dy).rem_euclid(i64::from(world.map.height())),
+            )
+            .expect("wrapped surface y fits in u32"),
+        };
+        let tile = world
+            .map
+            .tile_wrapped(i64::from(position.x), i64::from(position.y));
+        if world
+            .movement_rules
+            .get(tile)
+            .is_some_and(|rule| rule.creature_walkable)
+        {
+            let eligible = world
+                .encounters
+                .iter()
+                .enumerate()
+                .filter_map(|(index, encounter)| {
+                    (encounter.minimum_moves <= world.moves
+                        && encounter.surface_tiles.contains(&tile))
+                    .then_some(index)
+                })
+                .collect::<Vec<_>>();
+            if eligible.is_empty() {
+                continue;
+            }
+            let era_mask = eligible.len() - 1;
+            let selection = era_mask
+                & next_npc_random(&mut world.npc_random_state, 16)
+                & next_npc_random(&mut world.npc_random_state, 16);
+            let encounter_index = eligible[selection.min(era_mask)];
+            world.surface_creatures.push(SurfaceCreature {
+                encounter_index,
+                position,
+            });
+            return;
+        }
+    }
+}
+
+fn surface_directions_toward(
+    from: Position,
+    target: Position,
+    width: u32,
+    height: u32,
+    random_state: &mut u64,
+) -> Vec<Direction> {
+    let horizontal =
+        wrapped_axis_direction(from.x, target.x, width, Direction::West, Direction::East);
+    let vertical =
+        wrapped_axis_direction(from.y, target.y, height, Direction::North, Direction::South);
+    match (horizontal, vertical) {
+        (Some(horizontal), Some(vertical)) if next_npc_random(random_state, 2) == 0 => {
+            vec![horizontal, vertical]
+        }
+        (Some(horizontal), Some(vertical)) => vec![vertical, horizontal],
+        (Some(direction), None) | (None, Some(direction)) => vec![direction],
+        (None, None) => Vec::new(),
+    }
+}
+
+fn wrapped_axis_direction(
+    from: u32,
+    target: u32,
+    extent: u32,
+    negative: Direction,
+    positive: Direction,
+) -> Option<Direction> {
+    if from == target {
+        return None;
+    }
+    let positive_distance = (target + extent - from) % extent;
+    let negative_distance = (from + extent - target) % extent;
+    Some(if positive_distance <= negative_distance {
+        positive
+    } else {
+        negative
+    })
+}
+
+fn try_move_surface_creature(
+    world: &mut LoadedWorld,
+    creature_index: usize,
+    direction: Direction,
+) -> bool {
+    let from = world.surface_creatures[creature_index].position;
+    let destination = wrapped_step(from, direction, world.map.width(), world.map.height());
+    if world
+        .surface_creatures
+        .iter()
+        .enumerate()
+        .any(|(index, creature)| index != creature_index && creature.position == destination)
+    {
+        return false;
+    }
+    let current_tile = world.map.tile_wrapped(i64::from(from.x), i64::from(from.y));
+    let destination_tile = world
+        .map
+        .tile_wrapped(i64::from(destination.x), i64::from(destination.y));
+    let Some(current_rule) = world.movement_rules.get(current_tile) else {
+        return false;
+    };
+    let Some(destination_rule) = world.movement_rules.get(destination_tile) else {
+        return false;
+    };
+    if !current_rule.allows_person(destination_rule, direction) {
+        return false;
+    }
+    world.surface_creatures[creature_index].position = destination;
+    true
+}
+
+const fn wrapped_step(from: Position, direction: Direction, width: u32, height: u32) -> Position {
+    match direction {
+        Direction::North => Position {
+            x: from.x,
+            y: if from.y == 0 { height - 1 } else { from.y - 1 },
+        },
+        Direction::South => Position {
+            x: from.x,
+            y: (from.y + 1) % height,
+        },
+        Direction::East => Position {
+            x: (from.x + 1) % width,
+            y: from.y,
+        },
+        Direction::West => Position {
+            x: if from.x == 0 { width - 1 } else { from.x - 1 },
+            y: from.y,
+        },
+    }
+}
+
+fn begin_combat(world: &mut LoadedWorld, party: &PartyOverview, surface_index: usize) -> bool {
+    let creature = world.surface_creatures[surface_index];
+    let encounter = &world.encounters[creature.encounter_index];
+    let party_members = party
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| member_can_act(member))
+        .zip(&encounter.combat_map.party_starts)
+        .map(|((member_index, _), position)| CombatPartyMember {
+            member_index,
+            position: *position,
+            retreated: false,
+        })
+        .collect::<Vec<_>>();
+    if party_members.is_empty() {
+        return false;
+    }
+    let enemy_count = initial_enemy_count(
+        &mut world.npc_random_state,
+        encounter.creature_count,
+        party.members.len(),
+    )
+    .min(encounter.combat_map.creature_starts.len());
+    let base_hit_points = encounter.hit_points;
+    let enemies = encounter
+        .combat_map
+        .creature_starts
+        .iter()
+        .take(enemy_count)
+        .map(|position| CombatEnemy {
+            position: *position,
+            hit_points: initial_enemy_hit_points(&mut world.npc_random_state, base_hit_points),
+            frame: 0,
+        })
+        .collect::<Vec<_>>();
+    if enemies.is_empty() {
+        return false;
+    }
+    world.combat = Some(CombatState {
+        encounter_index: creature.encounter_index,
+        surface_position: creature.position,
+        party_members,
+        active_party_slot: 0,
+        enemies,
+        awaiting_attack_direction: false,
+    });
+    true
+}
+
+fn initial_enemy_count(random_state: &mut u64, group_size: usize, party_size: usize) -> usize {
+    if party_size == 0 {
+        return 0;
+    }
+    let mut count = next_npc_random(random_state, 8) + 1;
+    if count == 1 {
+        count = if group_size == 0 {
+            8
+        } else {
+            next_npc_random(random_state, group_size) + group_size + 1
+        };
+    }
+    while count > party_size * 2 {
+        count = next_npc_random(random_state, 16) + 1;
+    }
+    count
+}
+
+fn initial_enemy_hit_points(random_state: &mut u64, base_hit_points: u16) -> u16 {
+    let rolled = u16::try_from(next_npc_random(random_state, usize::from(base_hit_points)))
+        .expect("enemy HP roll fits in u16");
+    (rolled | (base_hit_points / 2)).max(24)
+}
+
+fn member_can_act(member: &PartyMemberSummary) -> bool {
+    matches!(member.status, PartyStatus::Good | PartyStatus::Poisoned) && member.hit_points > 0
+}
+
+fn combatant_can_act(party: &PartyOverview, combatant: &CombatPartyMember) -> bool {
+    !combatant.retreated
+        && party
+            .members
+            .get(combatant.member_index)
+            .is_some_and(member_can_act)
+}
+
+fn active_combat_member<'a>(
+    world: &LoadedWorld,
+    party: &'a PartyOverview,
+) -> Option<&'a PartyMemberSummary> {
+    let combat = world.combat.as_ref()?;
+    let combatant = combat.party_members.get(combat.active_party_slot)?;
+    party.members.get(combatant.member_index)
+}
+
+fn update_combat_world(
+    world: &mut LoadedWorld,
+    party: &mut PartyOverview,
+    action: Action,
+    messages: &mut Vec<String>,
+) -> ActionOutcome {
+    if action == Action::Cancel {
+        if world
+            .combat
+            .as_ref()
+            .is_some_and(|combat| combat.awaiting_attack_direction)
+        {
+            world
+                .combat
+                .as_mut()
+                .expect("combat exists")
+                .awaiting_attack_direction = false;
+            messages.push("Attack cancelled.".to_owned());
+            return ActionOutcome::UiChanged;
+        }
+        world.combat = None;
+        messages.push("Fled!".to_owned());
+        return ActionOutcome::FledCombat;
+    }
+    if action == Action::Attack {
+        world
+            .combat
+            .as_mut()
+            .expect("combat exists")
+            .awaiting_attack_direction = true;
+        messages.push("Attack".to_owned());
+        messages.push("Direction?".to_owned());
+        return ActionOutcome::UiChanged;
+    }
+    if action == Action::Confirm {
+        messages.push("Wait".to_owned());
+        return finish_party_action(world, party, messages, ActionOutcome::UiChanged);
+    }
+    let Some(direction) = action_direction(action) else {
+        return ActionOutcome::Ignored;
+    };
+    if world
+        .combat
+        .as_ref()
+        .is_some_and(|combat| combat.awaiting_attack_direction)
+    {
+        return combat_attack(world, party, direction, messages);
+    }
+    let outcome = move_in_combat(world, party, direction);
+    if matches!(outcome, ActionOutcome::Moved { .. }) {
+        finish_party_action(world, party, messages, outcome)
+    } else if outcome == ActionOutcome::Retreated {
+        messages.push("Retreated.".to_owned());
+        finish_party_action(world, party, messages, outcome)
+    } else if outcome == ActionOutcome::FledCombat {
+        messages.push("Party fled!".to_owned());
+        outcome
+    } else {
+        outcome
+    }
+}
+
+fn combat_attack(
+    world: &mut LoadedWorld,
+    party: &mut PartyOverview,
+    direction: Direction,
+    messages: &mut Vec<String>,
+) -> ActionOutcome {
+    let combat = world.combat.as_ref().expect("combat exists");
+    let attacker = combat.party_members[combat.active_party_slot];
+    let Some(member) = party.members.get(attacker.member_index) else {
+        return ActionOutcome::Ignored;
+    };
+    let enemy_index = combat_attack_target(
+        world,
+        party,
+        attacker,
+        direction,
+        member.attack_range,
+        member.attacks_through_party,
+    );
+    let attack_damage = member.attack_damage;
+    let combat = world.combat.as_mut().expect("combat exists");
+    combat.awaiting_attack_direction = false;
+    if let Some(enemy_index) = enemy_index {
+        combat.enemies[enemy_index].hit_points = combat.enemies[enemy_index]
+            .hit_points
+            .saturating_sub(attack_damage);
+        messages.push("Hit!".to_owned());
+        if combat.enemies[enemy_index].hit_points == 0 {
+            let name = world.encounters[combat.encounter_index].name.clone();
+            combat.enemies.remove(enemy_index);
+            messages.push(format!("{name} defeated!"));
+        }
+    } else {
+        messages.push("Missed!".to_owned());
+    }
+    if world
+        .combat
+        .as_ref()
+        .is_some_and(|combat| combat.enemies.is_empty())
+    {
+        finish_combat(world);
+        messages.push("Victory!".to_owned());
+        return ActionOutcome::CombatWon;
+    }
+    finish_party_action(world, party, messages, ActionOutcome::Attacked)
+}
+
+fn combat_attack_target(
+    world: &LoadedWorld,
+    party: &PartyOverview,
+    attacker: CombatPartyMember,
+    direction: Direction,
+    range: u32,
+    attacks_through_party: bool,
+) -> Option<usize> {
+    let combat = world.combat.as_ref()?;
+    let map = &world.encounters[combat.encounter_index].combat_map.map;
+    let mut position = attacker.position;
+    for _ in 0..range.max(1) {
+        position = bounded_step(position, direction, map.width(), map.height())?;
+        if let Some(index) = combat
+            .enemies
+            .iter()
+            .position(|enemy| enemy.position == position)
+        {
+            return Some(index);
+        }
+        let occupied_by_party = combat.party_members.iter().any(|combatant| {
+            combatant.member_index != attacker.member_index
+                && combatant.position == position
+                && combatant_can_act(party, combatant)
+        });
+        if occupied_by_party && !attacks_through_party {
+            return None;
+        }
+        let tile = map.tile(position.x, position.y)?;
+        if !world
+            .movement_rules
+            .get(tile)
+            .is_some_and(|rule| rule.creature_walkable)
+        {
+            return None;
+        }
+    }
+    None
+}
+
+fn finish_party_action(
+    world: &mut LoadedWorld,
+    party: &mut PartyOverview,
+    messages: &mut Vec<String>,
+    outcome: ActionOutcome,
+) -> ActionOutcome {
+    let combat = world.combat.as_ref().expect("combat exists");
+    let next_slot = ((combat.active_party_slot + 1)..combat.party_members.len())
+        .find(|slot| combatant_can_act(party, &combat.party_members[*slot]));
+    if let Some(next_slot) = next_slot {
+        world
+            .combat
+            .as_mut()
+            .expect("combat exists")
+            .active_party_slot = next_slot;
+        push_active_member_turn(world, party, messages);
+        return outcome;
+    }
+    if advance_combat_enemies(world, party, messages) {
+        return ActionOutcome::PartyDefeated;
+    }
+    let Some(first_slot) = world.combat.as_ref().and_then(|combat| {
+        combat
+            .party_members
+            .iter()
+            .position(|combatant| combatant_can_act(party, combatant))
+    }) else {
+        world.combat = None;
+        messages.push("Party defeated!".to_owned());
+        return ActionOutcome::PartyDefeated;
+    };
+    world
+        .combat
+        .as_mut()
+        .expect("combat exists")
+        .active_party_slot = first_slot;
+    push_active_member_turn(world, party, messages);
+    outcome
+}
+
+fn push_active_member_turn(world: &LoadedWorld, party: &PartyOverview, messages: &mut Vec<String>) {
+    if let Some(member) = active_combat_member(world, party) {
+        messages.push(format!("{} with {}", member.name, member.weapon_name));
+    }
+}
+
+fn finish_combat(world: &mut LoadedWorld) {
+    let Some(combat) = world.combat.take() else {
+        return;
+    };
+    if let Some(index) = world.surface_creatures.iter().position(|creature| {
+        creature.encounter_index == combat.encounter_index
+            && creature.position == combat.surface_position
+    }) {
+        world.surface_creatures.remove(index);
+    }
+}
+
+fn move_in_combat(
+    world: &mut LoadedWorld,
+    party: &PartyOverview,
+    direction: Direction,
+) -> ActionOutcome {
+    let combat = world.combat.as_ref().expect("combat exists");
+    let encounter = &world.encounters[combat.encounter_index];
+    let from = combat.party_members[combat.active_party_slot].position;
+    let Some(destination) = bounded_step(
+        from,
+        direction,
+        encounter.combat_map.map.width(),
+        encounter.combat_map.map.height(),
+    ) else {
+        let active_slot = combat.active_party_slot;
+        world.combat.as_mut().expect("combat exists").party_members[active_slot].retreated = true;
+        let party_fled = world.combat.as_ref().is_some_and(|combat| {
+            combat
+                .party_members
+                .iter()
+                .all(|member| !combatant_can_act(party, member))
+        });
+        if party_fled {
+            world.combat = None;
+            return ActionOutcome::FledCombat;
+        }
+        return ActionOutcome::Retreated;
+    };
+    if combat
+        .enemies
+        .iter()
+        .any(|enemy| enemy.position == destination)
+        || combat.party_members.iter().any(|combatant| {
+            combatant.position == destination && combatant_can_act(party, combatant)
+        })
+        || !combat_step_allowed(world, from, destination, direction)
+    {
+        return ActionOutcome::Blocked {
+            destination,
+            tile: encounter
+                .combat_map
+                .map
+                .tile(destination.x, destination.y)
+                .expect("bounded destination is in bounds"),
+        };
+    }
+    let active_slot = combat.active_party_slot;
+    world.combat.as_mut().expect("combat exists").party_members[active_slot].position = destination;
+    ActionOutcome::Moved {
+        from,
+        to: destination,
+    }
+}
+
+fn combat_step_allowed(
+    world: &LoadedWorld,
+    from: Position,
+    destination: Position,
+    direction: Direction,
+) -> bool {
+    let combat = world.combat.as_ref().expect("combat exists");
+    let map = &world.encounters[combat.encounter_index].combat_map.map;
+    let Some(current_tile) = map.tile(from.x, from.y) else {
+        return false;
+    };
+    let Some(destination_tile) = map.tile(destination.x, destination.y) else {
+        return false;
+    };
+    world
+        .movement_rules
+        .get(current_tile)
+        .zip(world.movement_rules.get(destination_tile))
+        .is_some_and(|(current, destination)| current.allows_person(destination, direction))
+}
+
+fn advance_combat_enemies(
+    world: &mut LoadedWorld,
+    party: &mut PartyOverview,
+    messages: &mut Vec<String>,
+) -> bool {
+    let Some(combat) = &world.combat else {
+        return false;
+    };
+    let enemy_count = combat.enemies.len();
+    for enemy_index in 0..enemy_count {
+        let from = world.combat.as_ref().expect("combat exists").enemies[enemy_index].position;
+        let Some(target) = nearest_living_party_member(world, party, from) else {
+            world.combat = None;
+            messages.push("Party defeated!".to_owned());
+            return true;
+        };
+        if positions_adjacent(from, target.position) {
+            if combat_enemy_attack(world, party, target.member_index, messages) {
+                return true;
+            }
+            continue;
+        }
+        for direction in directions_toward(from, target.position, &mut world.npc_random_state) {
+            let combat = world.combat.as_ref().expect("combat exists");
+            let map = &world.encounters[combat.encounter_index].combat_map.map;
+            let Some(destination) = bounded_step(from, direction, map.width(), map.height()) else {
+                continue;
+            };
+            if combat
+                .enemies
+                .iter()
+                .enumerate()
+                .any(|(index, enemy)| index != enemy_index && enemy.position == destination)
+                || combat.party_members.iter().any(|combatant| {
+                    combatant.position == destination && combatant_can_act(party, combatant)
+                })
+                || !combat_step_allowed(world, from, destination, direction)
+            {
+                continue;
+            }
+            world.combat.as_mut().expect("combat exists").enemies[enemy_index].position =
+                destination;
+            break;
+        }
+    }
+    false
+}
+
+fn nearest_living_party_member(
+    world: &LoadedWorld,
+    party: &PartyOverview,
+    from: Position,
+) -> Option<CombatPartyMember> {
+    world
+        .combat
+        .as_ref()?
+        .party_members
+        .iter()
+        .filter(|combatant| combatant_can_act(party, combatant))
+        .min_by_key(|combatant| {
+            from.x.abs_diff(combatant.position.x) + from.y.abs_diff(combatant.position.y)
+        })
+        .copied()
+}
+
+fn combat_enemy_attack(
+    world: &mut LoadedWorld,
+    party: &mut PartyOverview,
+    member_index: usize,
+    messages: &mut Vec<String>,
+) -> bool {
+    let combat = world.combat.as_ref().expect("combat exists");
+    let encounter = &world.encounters[combat.encounter_index];
+    let random_damage = next_npc_random(
+        &mut world.npc_random_state,
+        usize::from(encounter.hit_points >> 2),
+    );
+    let damage = u16::try_from((random_damage >> 4) * 10 + random_damage % 10)
+        .expect("bounded enemy damage fits in u16");
+    let member = &mut party.members[member_index];
+    if damage == 0 {
+        messages.push(format!("{} misses {}.", encounter.name, member.name));
+        return false;
+    }
+    member.hit_points = member.hit_points.saturating_sub(damage);
+    messages.push(format!(
+        "{} hits {} for {damage}!",
+        encounter.name, member.name
+    ));
+    if member.hit_points == 0 {
+        member.status = PartyStatus::Dead;
+        messages.push(format!("{} is slain!", member.name));
+    }
+    if party
+        .members
+        .iter()
+        .all(|member| member.status == PartyStatus::Dead || member.hit_points == 0)
+    {
+        world.combat = None;
+        messages.push("Party defeated!".to_owned());
+        return true;
+    }
+    false
+}
+
+fn positions_adjacent(first: Position, second: Position) -> bool {
+    first.x.abs_diff(second.x) + first.y.abs_diff(second.y) == 1
+}
+
 fn render_active_map(
     target: &mut Framebuffer<'_>,
     world: &LoadedWorld,
+    party: &PartyOverview,
     origin_x: u32,
     origin_y: u32,
 ) {
+    if let Some(combat) = &world.combat {
+        render_combat(target, world, party, combat, origin_x, origin_y);
+        return;
+    }
     let columns = WORLD_VIEW_TILES.min(
         target
             .width
@@ -1978,6 +3032,23 @@ fn render_active_map(
                 );
             }
         }
+    } else {
+        for creature in &world.surface_creatures {
+            let view_x = wrapped_view_offset(creature.position.x, start_x, world.map.width());
+            let view_y = wrapped_view_offset(creature.position.y, start_y, world.map.height());
+            if let (Some(view_x), Some(view_y)) = (view_x, view_y)
+                && view_x < columns
+                && view_y < rows
+            {
+                let tile = world.encounters[creature.encounter_index].tile;
+                target.draw_tile(
+                    &world.tiles,
+                    tile,
+                    origin_x + view_x * world.tiles.tile_width(),
+                    origin_y + view_y * world.tiles.tile_height(),
+                );
+            }
+        }
     }
 
     target.draw_tile(
@@ -1988,9 +3059,77 @@ fn render_active_map(
     );
 }
 
+fn wrapped_view_offset(position: u32, start: i64, extent: u32) -> Option<u32> {
+    let extent = i64::from(extent);
+    let normalized_start = start.rem_euclid(extent);
+    let offset = (i64::from(position) - normalized_start).rem_euclid(extent);
+    u32::try_from(offset).ok()
+}
+
+fn render_combat(
+    target: &mut Framebuffer<'_>,
+    world: &LoadedWorld,
+    party: &PartyOverview,
+    combat: &CombatState,
+    origin_x: u32,
+    origin_y: u32,
+) {
+    let encounter = &world.encounters[combat.encounter_index];
+    let map = &encounter.combat_map.map;
+    let columns = map.width().min(
+        target
+            .width
+            .saturating_sub(origin_x)
+            .checked_div(world.tiles.tile_width())
+            .unwrap_or_default(),
+    );
+    let rows = map.height().min(
+        target
+            .height
+            .saturating_sub(origin_y)
+            .checked_div(world.tiles.tile_height())
+            .unwrap_or_default(),
+    );
+    for y in 0..rows {
+        for x in 0..columns {
+            if let Some(tile) = map.tile(x, y) {
+                target.draw_tile(
+                    &world.tiles,
+                    tile,
+                    origin_x + x * world.tiles.tile_width(),
+                    origin_y + y * world.tiles.tile_height(),
+                );
+            }
+        }
+    }
+    for enemy in &combat.enemies {
+        target.draw_tile(
+            &world.tiles,
+            TileId(encounter.tile.0 + enemy.frame),
+            origin_x + enemy.position.x * world.tiles.tile_width(),
+            origin_y + enemy.position.y * world.tiles.tile_height(),
+        );
+    }
+    for combatant in &combat.party_members {
+        let Some(member) = party.members.get(combatant.member_index) else {
+            continue;
+        };
+        if combatant_can_act(party, combatant) {
+            target.draw_tile(
+                &world.tiles,
+                member.combat_tile,
+                origin_x + combatant.position.x * world.tiles.tile_width(),
+                origin_y + combatant.position.y * world.tiles.tile_height(),
+            );
+        }
+    }
+}
+
 fn render_gameplay_ui(
     target: &mut Framebuffer<'_>,
     ui: &GameplayUi,
+    party: &PartyOverview,
+    active_member: Option<usize>,
     messages: &[String],
     input: Option<&str>,
 ) {
@@ -2000,14 +3139,24 @@ fn render_gameplay_ui(
         target.draw_glyph(&ui.font, 0x0d, x, 0);
     }
 
-    for (row, member) in ui.party.members.iter().take(8).enumerate() {
-        let line = party_overview_line(row, member);
+    for (row, member) in party.members.iter().take(8).enumerate() {
+        let active = active_member == Some(row);
+        let line = party_overview_line(row, member, active);
         let y = u32::try_from(row + 1).expect("party row fits in u32") * ui.font.glyph_height();
         target.draw_text(&ui.font, &line, STATS_X, y, STATS_WIDTH);
+        if active {
+            target.invert_rectangle(
+                STATS_X,
+                y,
+                u32::try_from(STATS_WIDTH).expect("status width fits in u32")
+                    * ui.font.glyph_width(),
+                ui.font.glyph_height(),
+            );
+        }
     }
 
-    let food = ui.party.food_hundredths / 100;
-    let summary = format!("F:{food:04}   G:{:04}", ui.party.gold);
+    let food = party.food_hundredths / 100;
+    let summary = format!("F:{food:04}   G:{:04}", party.gold);
     target.draw_text(&ui.font, summary.as_bytes(), STATS_X, 80, STATS_WIDTH);
 
     let message_capacity = MESSAGE_LINES.saturating_sub(usize::from(input.is_some()));
@@ -2035,7 +3184,12 @@ fn render_gameplay_ui(
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_interface(target: &mut Framebuffer<'_>, ui: &GameplayUi, state: &UiState) {
+fn render_interface(
+    target: &mut Framebuffer<'_>,
+    ui: &GameplayUi,
+    party: &PartyOverview,
+    state: &UiState,
+) {
     match state.mode {
         UiMode::StartupMenu => {
             let graphical = draw_menu_background(target, ui);
@@ -2078,7 +3232,7 @@ fn render_interface(target: &mut Framebuffer<'_>, ui: &GameplayUi, state: &UiSta
             }
             if !state.notice.is_empty() {
                 draw_centered(target, &ui.font, state.notice.as_bytes(), 184);
-            } else if ui.party.members.is_empty() {
+            } else if party.members.is_empty() {
                 draw_centered(target, &ui.font, b"No initialized PARTY.SAV", 184);
             }
         }
@@ -2288,10 +3442,10 @@ fn wrap_message(message: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn party_overview_line(index: usize, member: &PartyMemberSummary) -> Vec<u8> {
+fn party_overview_line(index: usize, member: &PartyMemberSummary, active: bool) -> Vec<u8> {
     let mut line = Vec::with_capacity(STATS_WIDTH);
     line.push(b'1' + u8::try_from(index).expect("party index fits in u8"));
-    line.push(b'-');
+    line.push(if active { 0x08 } else { b'-' });
     line.extend(member.name.bytes().take(8));
     line.resize(11, b' ');
     line.extend(format!("{:>3}", member.hit_points).bytes());
@@ -2319,11 +3473,76 @@ mod tests {
     }
 
     fn test_tiles() -> TileSet {
-        TileSet::from_rgba8(1, 1, vec![0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255]).unwrap()
+        TileSet::from_rgba8(
+            1,
+            1,
+            vec![
+                0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+                255, 0, 255, 255,
+            ],
+        )
+        .unwrap()
     }
 
     fn test_rules() -> MovementRules {
         MovementRules::new(vec![TileRule::walkable(); 3]).unwrap()
+    }
+
+    fn test_encounter(hit_points: u16) -> EncounterDefinition {
+        EncounterDefinition {
+            name: "Rat".to_owned(),
+            tile: TileId(1),
+            surface_tiles: vec![TileId(0)],
+            minimum_moves: 0,
+            creature_count: 1,
+            hit_points,
+            combat_map: CombatMap {
+                map: WorldMap::new(11, 11, vec![TileId(0); 121]).unwrap(),
+                creature_starts: vec![Position { x: 5, y: 5 }, Position { x: 6, y: 5 }],
+                party_starts: vec![Position { x: 5, y: 6 }, Position { x: 6, y: 6 }],
+            },
+        }
+    }
+
+    fn engine_in_test_combat(hit_points: u16) -> Engine {
+        let mut engine = Engine::new();
+        engine
+            .load_world(
+                test_tiles(),
+                WorldMap::new(16, 16, vec![TileId(0); 256]).unwrap(),
+                Position { x: 8, y: 8 },
+                TileId(2),
+                TransportMode::Foot,
+                test_rules(),
+            )
+            .unwrap();
+        engine
+            .install_encounter(test_encounter(hit_points))
+            .unwrap();
+        engine.party = PartyOverview {
+            members: vec![PartyMemberSummary {
+                name: "Avatar".to_owned(),
+                hit_points: 100,
+                status: PartyStatus::Good,
+                combat_tile: TileId(2),
+                weapon_name: "Staff".to_owned(),
+                attack_damage: 16,
+                attack_range: 1,
+                attacks_through_party: false,
+            }],
+            food_hundredths: 0,
+            gold: 0,
+        };
+        let party = engine.party.clone();
+        let world = engine.world.as_mut().unwrap();
+        world.surface_creatures.push(SurfaceCreature {
+            encounter_index: 0,
+            position: Position { x: 8, y: 8 },
+        });
+        assert!(begin_combat(world, &party, 0));
+        world.combat.as_mut().unwrap().enemies.truncate(1);
+        world.combat.as_mut().unwrap().enemies[0].hit_points = hit_points;
+        engine
     }
 
     fn test_font() -> BitmapFont {
@@ -2377,6 +3596,315 @@ mod tests {
         let frame = render(&Engine::new());
 
         assert!(frame.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn tactical_attacks_defeat_an_encounter_and_remove_its_surface_creature() {
+        let mut engine = engine_in_test_combat(32);
+
+        assert!(engine.in_combat());
+        assert_eq!(engine.update(Action::Attack), ActionOutcome::UiChanged);
+        assert_eq!(engine.update(Action::MoveNorth), ActionOutcome::Attacked);
+        assert!(engine.in_combat());
+        engine.update(Action::Attack);
+        assert_eq!(engine.update(Action::MoveNorth), ActionOutcome::CombatWon);
+
+        assert!(!engine.in_combat());
+        assert!(engine.world.as_ref().unwrap().surface_creatures.is_empty());
+        assert!(
+            engine
+                .messages()
+                .iter()
+                .any(|message| message == "Victory!")
+        );
+    }
+
+    #[test]
+    fn imported_move_count_drives_surface_era_state() {
+        let mut engine = Engine::new();
+        engine
+            .load_world(
+                test_tiles(),
+                WorldMap::new(1, 1, vec![TileId(0)]).unwrap(),
+                Position { x: 0, y: 0 },
+                TileId(2),
+                TransportMode::Foot,
+                test_rules(),
+            )
+            .unwrap();
+
+        engine.set_move_count(30_001).unwrap();
+
+        assert_eq!(engine.world.as_ref().unwrap().moves, 30_001);
+    }
+
+    #[test]
+    fn original_encounter_rolls_respect_party_limit_and_hp_floor() {
+        let mut saw_large_group_roll = false;
+        for seed in 1..=256 {
+            let mut state = seed;
+            let count = initial_enemy_count(&mut state, 10, 8);
+            assert!((1..=16).contains(&count));
+            saw_large_group_roll |= count > 10;
+
+            let hp = initial_enemy_hit_points(&mut state, 80);
+            assert!((40..=127).contains(&hp));
+        }
+        assert!(saw_large_group_roll);
+
+        for seed in 1..=256 {
+            let mut state = seed;
+            assert!(initial_enemy_count(&mut state, 12, 1) <= 2);
+        }
+    }
+
+    #[test]
+    fn combat_creatures_advance_through_four_shape_frames() {
+        let mut engine = engine_in_test_combat(32);
+        let initial_frame = engine
+            .world
+            .as_ref()
+            .unwrap()
+            .combat
+            .as_ref()
+            .unwrap()
+            .enemies[0]
+            .frame;
+        let enemy_pixel = (5 + usize::try_from(LOGICAL_WIDTH).unwrap() * 5) * BYTES_PER_PIXEL;
+        let initial_render = render(&engine);
+        assert_eq!(
+            &initial_render[enemy_pixel..enemy_pixel + BYTES_PER_PIXEL],
+            &[255, 0, 0, 255]
+        );
+
+        let changed = (0..16).any(|_| engine.advance_animation());
+
+        assert!(changed);
+        let frame = engine
+            .world
+            .as_ref()
+            .unwrap()
+            .combat
+            .as_ref()
+            .unwrap()
+            .enemies[0]
+            .frame;
+        assert_eq!(frame, (initial_frame + 1) % 4);
+        let animated_render = render(&engine);
+        assert_eq!(
+            &animated_render[enemy_pixel..enemy_pixel + BYTES_PER_PIXEL],
+            &[0, 255, 0, 255]
+        );
+    }
+
+    #[test]
+    fn combat_uses_original_focus_marker_and_weapon_announcement() {
+        let mut engine = engine_in_test_combat(32);
+
+        engine.announce_combat();
+
+        assert_eq!(
+            party_overview_line(0, &engine.party.members[0], true)[..2],
+            [b'1', 0x08]
+        );
+        let messages = engine.messages().join(" ");
+        assert!(messages.contains("**** COMBAT ****"));
+        assert!(messages.contains("Avatar with Staff"));
+    }
+
+    #[test]
+    fn fleeing_keeps_the_surface_encounter_available() {
+        let mut engine = engine_in_test_combat(32);
+
+        assert_eq!(engine.update(Action::Cancel), ActionOutcome::FledCombat);
+
+        assert!(!engine.in_combat());
+        assert_eq!(engine.world.as_ref().unwrap().surface_creatures.len(), 1);
+    }
+
+    #[test]
+    fn party_members_take_turns_before_the_enemy_round() {
+        let mut engine = engine_in_test_combat(48);
+        engine.party.members.push(PartyMemberSummary {
+            name: "Iolo".to_owned(),
+            hit_points: 100,
+            status: PartyStatus::Good,
+            combat_tile: TileId(2),
+            weapon_name: "Sling".to_owned(),
+            attack_damage: 16,
+            attack_range: 11,
+            attacks_through_party: false,
+        });
+        engine.world.as_mut().unwrap().encounters[0].creature_count = 2;
+        let party = engine.party.clone();
+        let world = engine.world.as_mut().unwrap();
+        world.combat = None;
+        assert!(begin_combat(world, &party, 0));
+        let enemy_positions = world
+            .combat
+            .as_ref()
+            .unwrap()
+            .enemies
+            .iter()
+            .map(|enemy| enemy.position)
+            .collect::<Vec<_>>();
+
+        engine.update(Action::Confirm);
+
+        let combat = engine.world.as_ref().unwrap().combat.as_ref().unwrap();
+        assert_eq!(combat.active_party_slot, 1);
+        assert_eq!(
+            combat
+                .enemies
+                .iter()
+                .map(|enemy| enemy.position)
+                .collect::<Vec<_>>(),
+            enemy_positions
+        );
+        assert_eq!(engine.party().members[0].hit_points, 100);
+        assert_eq!(engine.party().members[1].hit_points, 100);
+
+        engine.update(Action::Confirm);
+
+        let combat = engine.world.as_ref().unwrap().combat.as_ref().unwrap();
+        assert_eq!(combat.active_party_slot, 0);
+        assert!(
+            engine
+                .messages()
+                .iter()
+                .filter(|message| message.starts_with("Rat "))
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn missile_attacks_cross_the_battlefield() {
+        let mut engine = engine_in_test_combat(32);
+        engine.party.members[0].attack_range = 11;
+        engine
+            .world
+            .as_mut()
+            .unwrap()
+            .combat
+            .as_mut()
+            .unwrap()
+            .enemies[0]
+            .position = Position { x: 5, y: 1 };
+
+        engine.update(Action::Attack);
+        assert_eq!(engine.update(Action::MoveNorth), ActionOutcome::Attacked);
+
+        assert_eq!(
+            engine
+                .world
+                .as_ref()
+                .unwrap()
+                .combat
+                .as_ref()
+                .unwrap()
+                .enemies[0]
+                .hit_points,
+            16
+        );
+    }
+
+    #[test]
+    fn surface_spawning_selects_from_all_eligible_creatures() {
+        let mut engine = Engine::new();
+        engine
+            .load_world(
+                test_tiles(),
+                WorldMap::new(16, 16, vec![TileId(0); 256]).unwrap(),
+                Position { x: 8, y: 8 },
+                TileId(2),
+                TransportMode::Foot,
+                test_rules(),
+            )
+            .unwrap();
+        engine.install_encounter(test_encounter(32)).unwrap();
+        let mut bat = test_encounter(32);
+        bat.name = "Bat".to_owned();
+        bat.tile = TileId(2);
+        engine.install_encounter(bat).unwrap();
+        let world = engine.world.as_mut().unwrap();
+        world.moves = 100;
+        let mut selected = std::collections::HashSet::new();
+
+        for _ in 0..32 {
+            spawn_surface_creature(world);
+            let creature = world.surface_creatures.pop().unwrap();
+            selected.insert(world.encounters[creature.encounter_index].name.clone());
+        }
+
+        assert_eq!(
+            selected,
+            std::collections::HashSet::from(["Rat".to_owned(), "Bat".to_owned()])
+        );
+    }
+
+    #[test]
+    fn leaving_the_map_retreats_the_last_party_member() {
+        let mut engine = engine_in_test_combat(32);
+        engine
+            .world
+            .as_mut()
+            .unwrap()
+            .combat
+            .as_mut()
+            .unwrap()
+            .party_members[0]
+            .position = Position { x: 5, y: 10 };
+
+        assert_eq!(engine.update(Action::MoveSouth), ActionOutcome::FledCombat);
+
+        assert!(!engine.in_combat());
+        assert_eq!(engine.world.as_ref().unwrap().surface_creatures.len(), 1);
+        assert!(
+            engine
+                .messages()
+                .iter()
+                .any(|message| message == "Party fled!")
+        );
+    }
+
+    #[test]
+    fn adjacent_enemies_damage_canonical_party_state() {
+        let mut engine = engine_in_test_combat(48);
+
+        engine.update(Action::Attack);
+        assert_eq!(engine.update(Action::MoveNorth), ActionOutcome::Attacked);
+
+        assert!(engine.party().members[0].hit_points < 100);
+        assert!(
+            engine
+                .messages()
+                .iter()
+                .any(|message| message.contains("hits Avatar"))
+        );
+    }
+
+    #[test]
+    fn a_lethal_enemy_attack_ends_combat_and_marks_the_member_dead() {
+        let mut engine = engine_in_test_combat(1_000);
+        engine.party.members[0].hit_points = 1;
+
+        engine.update(Action::Attack);
+        assert_eq!(
+            engine.update(Action::MoveNorth),
+            ActionOutcome::PartyDefeated
+        );
+
+        assert!(!engine.in_combat());
+        assert_eq!(engine.party().members[0].hit_points, 0);
+        assert_eq!(engine.party().members[0].status, PartyStatus::Dead);
+        assert_eq!(engine.world.as_ref().unwrap().surface_creatures.len(), 1);
+        assert!(
+            engine
+                .messages()
+                .iter()
+                .any(|message| message == "Party defeated!")
+        );
     }
 
     #[test]
@@ -2443,18 +3971,30 @@ mod tests {
                 test_rules(),
             )
             .unwrap();
-        for (name, entrance, start) in [
-            ("Alpha", Position { x: 0, y: 0 }, Position { x: 0, y: 0 }),
-            ("Beta", Position { x: 1, y: 0 }, Position { x: 1, y: 1 }),
+        for (id, name, entrance, start) in [
+            (
+                LocationId(1),
+                "Alpha",
+                Position { x: 0, y: 0 },
+                Position { x: 0, y: 0 },
+            ),
+            (
+                LocationId(2),
+                "Beta",
+                Position { x: 1, y: 0 },
+                Position { x: 1, y: 1 },
+            ),
         ] {
             engine
                 .install_location(LocationMap {
+                    id,
                     name: name.to_owned(),
-                    entrance,
+                    overworld_entrance: Some(entrance),
                     start,
                     border_tile: TileId(0),
                     map: WorldMap::new(2, 2, vec![TileId(0); 4]).unwrap(),
                     people: Vec::new(),
+                    portals: Vec::new(),
                 })
                 .unwrap();
         }
@@ -2480,6 +4020,76 @@ mod tests {
     }
 
     #[test]
+    fn traverses_bidirectional_portals_without_exiting_internal_maps() {
+        let map = WorldMap::new(3, 3, vec![TileId(0); 9]).unwrap();
+        let mut engine = Engine::new();
+        engine
+            .load_world(
+                test_tiles(),
+                map,
+                Position { x: 1, y: 1 },
+                TileId(2),
+                TransportMode::Foot,
+                test_rules(),
+            )
+            .unwrap();
+        engine
+            .install_location(LocationMap {
+                id: LocationId(1),
+                name: "First Floor".to_owned(),
+                overworld_entrance: Some(Position { x: 1, y: 1 }),
+                start: Position { x: 1, y: 1 },
+                border_tile: TileId(0),
+                map: WorldMap::new(3, 3, vec![TileId(0); 9]).unwrap(),
+                people: Vec::new(),
+                portals: vec![LocationPortal {
+                    position: Position { x: 1, y: 1 },
+                    destination: LocationId(2),
+                    destination_position: Position { x: 0, y: 0 },
+                }],
+            })
+            .unwrap();
+        engine
+            .install_location(LocationMap {
+                id: LocationId(2),
+                name: "Second Floor".to_owned(),
+                overworld_entrance: None,
+                start: Position { x: 0, y: 0 },
+                border_tile: TileId(0),
+                map: WorldMap::new(3, 3, vec![TileId(0); 9]).unwrap(),
+                people: Vec::new(),
+                portals: vec![LocationPortal {
+                    position: Position { x: 0, y: 0 },
+                    destination: LocationId(1),
+                    destination_position: Position { x: 1, y: 1 },
+                }],
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine.update(Action::Confirm),
+            ActionOutcome::EnteredLocation
+        );
+        assert_eq!(
+            engine.update(Action::Confirm),
+            ActionOutcome::TraversedPortal
+        );
+        assert_eq!(engine.position(), Some(Position { x: 0, y: 0 }));
+        assert!(matches!(
+            engine.update(Action::MoveWest),
+            ActionOutcome::Blocked { .. }
+        ));
+        assert_eq!(
+            engine.update(Action::Confirm),
+            ActionOutcome::TraversedPortal
+        );
+
+        let world = engine.world.as_ref().unwrap();
+        assert_eq!(active_location_name(world), Some("First Floor"));
+        assert_eq!(engine.position(), Some(Position { x: 1, y: 1 }));
+    }
+
+    #[test]
     fn pursuing_people_advance_toward_the_avatar_after_a_turn() {
         let map = WorldMap::new(3, 3, vec![TileId(0); 9]).unwrap();
         let mut engine = Engine::new();
@@ -2495,8 +4105,9 @@ mod tests {
             .unwrap();
         engine
             .install_location(LocationMap {
+                id: LocationId(1),
                 name: "Test".to_owned(),
-                entrance: Position { x: 1, y: 1 },
+                overworld_entrance: Some(Position { x: 1, y: 1 }),
                 start: Position { x: 0, y: 2 },
                 border_tile: TileId(0),
                 map: WorldMap::new(5, 5, vec![TileId(0); 25]).unwrap(),
@@ -2506,6 +4117,7 @@ mod tests {
                     movement: PersonMovement::AttackAvatar,
                     dialogue: None,
                 }],
+                portals: Vec::new(),
             })
             .unwrap();
         engine.update(Action::Confirm);
@@ -2541,8 +4153,9 @@ mod tests {
             .unwrap();
         engine
             .install_location(LocationMap {
+                id: LocationId(1),
                 name: "Test".to_owned(),
-                entrance: Position { x: 1, y: 1 },
+                overworld_entrance: Some(Position { x: 1, y: 1 }),
                 start: Position { x: 2, y: 1 },
                 border_tile: TileId(0),
                 map: WorldMap::new(
@@ -2570,6 +4183,7 @@ mod tests {
                     movement: PersonMovement::AttackAvatar,
                     dialogue: None,
                 }],
+                portals: Vec::new(),
             })
             .unwrap();
         engine.update(Action::Confirm);
@@ -2604,8 +4218,9 @@ mod tests {
             .unwrap();
         engine
             .install_location(LocationMap {
+                id: LocationId(1),
                 name: "Britain".to_owned(),
-                entrance: Position { x: 1, y: 1 },
+                overworld_entrance: Some(Position { x: 1, y: 1 }),
                 start: Position { x: 0, y: 1 },
                 border_tile: TileId(0),
                 map: WorldMap::new(2, 2, vec![TileId(0); 4]).unwrap(),
@@ -2626,6 +4241,7 @@ mod tests {
                         no: "Alas.".to_owned(),
                     }),
                 }],
+                portals: Vec::new(),
             })
             .unwrap();
 
@@ -2800,6 +4416,11 @@ mod tests {
                     name: "Iolo".to_owned(),
                     hit_points: 300,
                     status: PartyStatus::Good,
+                    combat_tile: TileId(2),
+                    weapon_name: "Staff".to_owned(),
+                    attack_damage: 16,
+                    attack_range: 1,
+                    attacks_through_party: false,
                 }],
                 food_hundredths: 12_300,
                 gold: 42,
@@ -2841,6 +4462,11 @@ mod tests {
                     name: "Iolo".to_owned(),
                     hit_points: 300,
                     status: PartyStatus::Good,
+                    combat_tile: TileId(2),
+                    weapon_name: "Staff".to_owned(),
+                    attack_damage: 16,
+                    attack_range: 1,
+                    attacks_through_party: false,
                 }],
                 food_hundredths: 12_300,
                 gold: 42,
@@ -2890,10 +4516,15 @@ mod tests {
         );
         engine.install_new_game_content(NewGameContent {
             questions: vec!["A) First\nB) Second".to_owned(); 28],
-            professions: [NewGameProfession {
+            professions: std::array::from_fn(|_| NewGameProfession {
                 position: Position { x: 1, y: 0 },
                 hit_points: 200,
-            }; 8],
+                combat_tile: TileId(2),
+                weapon_name: "Staff".to_owned(),
+                attack_damage: 16,
+                attack_range: 1,
+                attacks_through_party: false,
+            }),
             food_hundredths: 30_000,
             gold: 200,
         });
@@ -2943,6 +4574,11 @@ mod tests {
                     y: 0,
                 },
                 hit_points: 200,
+                combat_tile: TileId(2),
+                weapon_name: "Staff".to_owned(),
+                attack_damage: 16,
+                attack_range: 1,
+                attacks_through_party: false,
             }),
             food_hundredths: 30_000,
             gold: 200,

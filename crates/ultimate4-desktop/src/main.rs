@@ -1,15 +1,16 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pixels::{Pixels, ScalingMode, SurfaceTexture};
 use ultimate4_core::{
-    Action, ActionOutcome, Engine, Framebuffer, LOGICAL_HEIGHT, LOGICAL_WIDTH, LoadWorldError,
-    LocationMap, PixelFormat, UiMode,
+    Action, ActionOutcome, EncounterDefinition, Engine, Framebuffer, LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    LoadWorldError, LocationMap, PixelFormat, UiMode,
 };
 use ultimate4_dos::{
-    DetectionReport, inspect_installation, load_charset_ega, load_new_game_content, load_party,
-    load_shapes_ega, load_surface_locations, load_ui_graphics, load_world_map,
+    DetectionReport, inspect_installation, load_charset_ega, load_locations, load_new_game_content,
+    load_party, load_shapes_ega, load_surface_encounters, load_ui_graphics, load_world_map,
     surface_movement_rules,
 };
 use winit::application::ApplicationHandler;
@@ -20,12 +21,14 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const WINDOW_SCALE: u32 = 3;
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct App {
     window: Option<Arc<Window>>,
     pixels: Option<Pixels<'static>>,
     engine: Engine,
+    next_animation: Option<Instant>,
 }
 
 impl App {
@@ -75,6 +78,7 @@ impl App {
             PhysicalKey::Code(KeyCode::KeyA) if gameplay && !text_entry => Action::MoveWest,
             PhysicalKey::Code(KeyCode::KeyD) if gameplay && !text_entry => Action::MoveEast,
             PhysicalKey::Code(KeyCode::KeyE) if gameplay && !text_entry => Action::Confirm,
+            PhysicalKey::Code(KeyCode::KeyF) if gameplay && !text_entry => Action::Attack,
             PhysicalKey::Code(KeyCode::KeyT) if gameplay && !text_entry => Action::Talk,
             PhysicalKey::Code(KeyCode::Space) if text_entry => Action::Text(' '),
             PhysicalKey::Code(KeyCode::Enter | KeyCode::Space) => Action::Confirm,
@@ -188,6 +192,21 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut deadline = self.next_animation.unwrap_or(now + ANIMATION_INTERVAL);
+        let mut changed = false;
+        while now >= deadline {
+            changed |= self.engine.advance_animation();
+            deadline += ANIMATION_INTERVAL;
+        }
+        self.next_animation = Some(deadline);
+        if changed {
+            self.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -209,7 +228,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let ui_graphics = load_ui_graphics(&report.game_directory)?;
             let tiles = load_shapes_ega(&report.game_directory)?;
             let map = load_world_map(&report.game_directory)?;
-            let locations = load_surface_locations(&report.game_directory)?;
+            let locations = load_locations(&report.game_directory)?;
+            let encounters = load_surface_encounters(&report.game_directory)?;
             let party = load_party(&report.game_directory)?;
             let overview = party.overview();
             app.engine.load_world(
@@ -220,7 +240,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 party.transport,
                 surface_movement_rules()?,
             )?;
+            app.engine.set_move_count(party.moves)?;
             install_locations(&mut app.engine, locations)?;
+            install_encounters(&mut app.engine, encounters)?;
             app.engine.install_gameplay_ui(font, overview);
             app.engine.install_new_game_content(new_game);
             app.engine.install_ui_graphics(ui_graphics);
@@ -235,54 +257,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let report = inspect_installation(path)?;
             print_detection_report(&report);
             if report.is_known_and_complete() {
-                let font = load_charset_ega(&report.game_directory)?;
-                let new_game = load_new_game_content(&report.game_directory)?;
-                let ui_graphics = load_ui_graphics(&report.game_directory)?;
-                let tiles = load_shapes_ega(&report.game_directory)?;
-                let map = load_world_map(&report.game_directory)?;
-                let locations = load_surface_locations(&report.game_directory)?;
-                let party = load_party(&report.game_directory)?;
-                let tile_count = tiles.len();
-                let tile_width = tiles.tile_width();
-                let tile_height = tiles.tile_height();
-                let map_width = map.width();
-                let map_height = map.height();
-                let location_summaries = locations.iter().map(location_summary).collect::<Vec<_>>();
-                let active_members = party.members.len();
-                let overview = party.overview();
-                app.engine.load_world(
-                    tiles,
-                    map,
-                    party.position,
-                    party.transport_tile,
-                    party.transport,
-                    surface_movement_rules()?,
-                )?;
-                install_locations(&mut app.engine, locations)?;
-                app.engine.install_gameplay_ui(font, overview);
-                app.engine.install_new_game_content(new_game);
-                app.engine.install_ui_graphics(ui_graphics);
-                println!(
-                    "  Graphics: {tile_count} tiles, {tile_width}×{tile_height} pixels, 16-color EGA"
-                );
-                println!(
-                    "  World: {}×{} tiles, initial position ({}, {}), location {:#04x}, {:?}",
-                    map_width,
-                    map_height,
-                    party.position.x,
-                    party.position.y,
-                    party.location,
-                    party.transport
-                );
-                println!("  Surface locations: {}", location_summaries.len());
-                for summary in location_summaries {
-                    println!("    {summary}");
-                }
-                println!(
-                    "  Party: {active_members} active, food {}, gold {}",
-                    party.food_hundredths / 100,
-                    party.gold
-                );
+                inspect_known_installation(&report, &mut app)?;
             }
             return Ok(());
         }
@@ -291,6 +266,88 @@ fn main() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+fn inspect_known_installation(
+    report: &DetectionReport,
+    app: &mut App,
+) -> Result<(), Box<dyn Error>> {
+    let font = load_charset_ega(&report.game_directory)?;
+    let new_game = load_new_game_content(&report.game_directory)?;
+    let ui_graphics = load_ui_graphics(&report.game_directory)?;
+    let tiles = load_shapes_ega(&report.game_directory)?;
+    let map = load_world_map(&report.game_directory)?;
+    let locations = load_locations(&report.game_directory)?;
+    let encounters = load_surface_encounters(&report.game_directory)?;
+    let party = load_party(&report.game_directory)?;
+    let tile_count = tiles.len();
+    let tile_width = tiles.tile_width();
+    let tile_height = tiles.tile_height();
+    let map_width = map.width();
+    let map_height = map.height();
+    let location_summaries = locations.iter().map(location_summary).collect::<Vec<_>>();
+    let surface_location_count = locations
+        .iter()
+        .filter(|location| location.overworld_entrance.is_some())
+        .count();
+    let active_members = party.members.len();
+    let encounter_profile_count = encounters.len();
+    let mut encounter_names = encounters
+        .iter()
+        .map(|encounter| encounter.name.clone())
+        .collect::<Vec<_>>();
+    encounter_names.sort_unstable();
+    encounter_names.dedup();
+    let mut encounter_terrains = encounters
+        .iter()
+        .flat_map(|encounter| encounter.surface_tiles.iter().map(|tile| tile.0))
+        .collect::<Vec<_>>();
+    encounter_terrains.sort_unstable();
+    encounter_terrains.dedup();
+    let overview = party.overview();
+    app.engine.load_world(
+        tiles,
+        map,
+        party.position,
+        party.transport_tile,
+        party.transport,
+        surface_movement_rules()?,
+    )?;
+    app.engine.set_move_count(party.moves)?;
+    install_locations(&mut app.engine, locations)?;
+    install_encounters(&mut app.engine, encounters)?;
+    app.engine.install_gameplay_ui(font, overview);
+    app.engine.install_new_game_content(new_game);
+    app.engine.install_ui_graphics(ui_graphics);
+    println!("  Graphics: {tile_count} tiles, {tile_width}×{tile_height} pixels, 16-color EGA");
+    println!(
+        "  World: {}×{} tiles, initial position ({}, {}), location {:#04x}, {:?}, {} moves",
+        map_width,
+        map_height,
+        party.position.x,
+        party.position.y,
+        party.location,
+        party.transport,
+        party.moves
+    );
+    println!(
+        "  Locations: {} ({surface_location_count} surface)",
+        location_summaries.len()
+    );
+    for summary in location_summaries {
+        println!("    {summary}");
+    }
+    println!(
+        "  Combat: {} creatures across {} terrain maps ({encounter_profile_count} profiles)",
+        encounter_names.len(),
+        encounter_terrains.len()
+    );
+    println!(
+        "  Party: {active_members} active, food {}, gold {}",
+        party.food_hundredths / 100,
+        party.gold
+    );
     Ok(())
 }
 
@@ -315,6 +372,16 @@ fn install_locations(
 ) -> Result<(), LoadWorldError> {
     for location in locations {
         engine.install_location(location)?;
+    }
+    Ok(())
+}
+
+fn install_encounters(
+    engine: &mut Engine,
+    encounters: Vec<EncounterDefinition>,
+) -> Result<(), LoadWorldError> {
+    for encounter in encounters {
+        engine.install_encounter(encounter)?;
     }
     Ok(())
 }
@@ -402,6 +469,7 @@ mod tests {
         assert!(action_accepts_repeat(Action::Backspace, true));
         assert!(!action_accepts_repeat(Action::Confirm, false));
         assert!(!action_accepts_repeat(Action::Talk, false));
+        assert!(!action_accepts_repeat(Action::Attack, false));
         assert!(!action_accepts_repeat(Action::Text('a'), false));
     }
 }
